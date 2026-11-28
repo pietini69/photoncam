@@ -4,7 +4,7 @@ All notable changes, new features, and bug fixes for **PhotonCAM** across every 
 
 ---
 
-## [v2.0.0-beta.1] – 2026-11-12
+## [v2.0.0] – 2026-11-28
 
 ### 🎨 Modular UI & Parametric Generators
 * **Photoshop-Style Tool Palette & Floating Inspector Panels:**
