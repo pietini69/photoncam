@@ -1,6 +1,6 @@
 [package]
 name = "photoncam"
-version = "1.2.11"
+version = "2.0.0"
 edition = "2021"
 authors = ["Niko Pietinen"]
 description = "PhotonCAM – Modern, high-performance laser cutting & engraving CAM software, featuring LightBurn .lbrn2 compatibility, vector optimization, image dithering, and multi-controller support (GRBL, Ruida)."
@@ -15,13 +15,14 @@ log = "0.4"
 env_logger = "0.11"
 rayon = "1.10"
 roxmltree = "0.20"
-eframe = { version = "0.31", optional = true }
+eframe = { version = "0.31", optional = true, features = ["persistence"] }
 rfd = { version = "0.15", optional = true }
 pollster = { version = "0.4", optional = true }
 ttf-parser = "0.25"
 miniz_oxide = "0.8"
 serialport = { version = "4.10.1", default-features = false }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native"] }
+qrcode = { version = "0.14", default-features = false }
 gltf = "1.4"
 
 [features]

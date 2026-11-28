@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>com.nikopietinen.photoncam</string>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>2.0.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.11</string>
+    <string>2.0.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleSignature</key>
@@ -20,35 +20,17 @@
     <string>PhotonCAM</string>
     <key>CFBundleIconFile</key>
     <string>photoncam.icns</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSRequiresAquaSystemAppearance</key>
+    <false/>
+    <key>LSMinimumSystemVersion</key>
+    <string>10.13</string>
     <key>NSCameraUsageDescription</key>
-    <string>PhotonCAM uses your camera for live laser bed alignment, perspective calibration, and automatic workpiece detection.</string>
-    <key>CFBundleDocumentTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>LightBurn Project</string>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>lbrn2</string>
-                <string>lbrn</string>
-            </array>
-            <key>CFBundleTypeRole</key>
-            <string>Editor</string>
-        </dict>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>Scalable Vector Graphics</string>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>svg</string>
-            </array>
-            <key>CFBundleTypeRole</key>
-            <string>Viewer</string>
-        </dict>
-    </array>
+    <string>PhotonCAM needs camera access to capture laser workspace alignment images.</string>
 </dict>
 </plist>

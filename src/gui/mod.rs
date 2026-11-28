@@ -5,6 +5,11 @@ use crate::geometry::{BoundingBox, Point2D, Polyline};
 use crate::optimizer::CutOptimizer;
 use eframe::egui;
 
+pub mod tool_palette;
+pub mod floating_panels;
+pub mod generators_dialogs;
+pub mod ui_layout;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTool {
     Select,
@@ -96,6 +101,7 @@ pub struct PreviewMove {
 #[derive(Debug, Clone)]
 pub struct PreviewJobData {
     pub moves: Vec<PreviewMove>,
+    pub path_starts: Vec<(Point2D, usize, bool, usize)>, // (start_pos, cut_order_index, is_inner_cut, nesting_depth)
     pub total_time_sec: f64,
     pub total_cut_distance: f64,
     pub total_rapid_distance: f64,
@@ -103,13 +109,23 @@ pub struct PreviewJobData {
 }
 
 impl PreviewJobData {
-    pub fn build(doc: &Document, default_kerf: f64) -> Self {
+    pub fn build(
+        doc: &Document,
+        default_kerf: f64,
+        inner_cuts_first: bool,
+        minimize_travel: bool,
+        allow_reversal: bool,
+    ) -> Self {
         let mut opt = CutOptimizer::new();
         opt.default_kerf = default_kerf;
+        opt.inner_cuts_first = inner_cuts_first;
+        opt.minimize_travel = minimize_travel;
+        opt.allow_reversal = allow_reversal;
         let job = opt.optimize(doc);
 
         let sim = crate::simulator::Simulator::default();
         let mut moves = Vec::new();
+        let mut path_starts = Vec::new();
         let mut current_pos = Point2D::ZERO;
         let mut current_time = 0.0;
         let mut total_cut_distance = 0.0;
@@ -135,6 +151,8 @@ impl PreviewJobData {
             if pts.len() < 2 {
                 continue;
             }
+
+            path_starts.push((pts[0], path.cut_order_index, path.is_inner_cut, path.nesting_depth));
 
             // Rapid move to start of path
             let rapid_dist = current_pos.distance_to(&pts[0]);
@@ -206,6 +224,7 @@ impl PreviewJobData {
 
         Self {
             moves,
+            path_starts,
             total_time_sec: current_time.max(0.001),
             total_cut_distance,
             total_rapid_distance,
@@ -310,6 +329,9 @@ pub struct LaserBurnApp {
     pub available_ports: Vec<String>,
 
     // Windows / Dialogs State
+    pub show_properties_window: bool,
+    pub show_objects_window: bool,
+    pub show_job_window: bool,
     pub show_connection_window: bool,
     pub show_settings_window: bool,
     pub show_web_remote_window: bool,
@@ -331,6 +353,8 @@ pub struct LaserBurnApp {
     pub text_on_path_offset: f64,
     pub text_on_path_perpendicular: f64,
     pub text_on_path_reverse: bool,
+    pub text_letter_spacing: f64,
+    pub text_line_spacing: f64,
 
     // Status
     pub status_msg: String,
@@ -429,6 +453,7 @@ pub struct LaserBurnApp {
     pub mat_test_max_power: f64,
     pub mat_test_box_size: f64,
     pub mat_test_is_engrave: bool,
+    pub mat_test_speed_in_mm_min: bool,
 
     // Engraving Depth Test Generator Window State
     pub show_depth_test_window: bool,
@@ -484,19 +509,39 @@ pub struct LaserBurnApp {
     pub show_nesting_window: bool,
     pub nesting_options: crate::nesting::NestingOptions,
     pub nesting_result: Option<crate::nesting::NestingResult>,
+
+    // Advanced Generators (Box Maker, Living Hinge, QR Code, Variable Text)
+    pub show_box_maker_window: bool,
+    pub box_maker_params: crate::generator::BoxMakerParams,
+    pub show_living_hinge_window: bool,
+    pub living_hinge_params: crate::generator::LivingHingeParams,
+    pub show_qr_code_window: bool,
+    pub qr_code_params: crate::generator::QrCodeParams,
+    pub show_variable_text_window: bool,
+    pub variable_text_params: crate::generator::VariableTextParams,
+
+    // Photoshop-Style V2 Tool Palette State
+    pub show_tools_palette: bool,
+    pub detach_tools_window: bool,
+    pub open_flyout: Option<tool_palette::ToolCategory>,
+    pub last_flyout_anchor: Option<egui::Rect>,
+
+    // Persistent UI Layout & Windows State
+    pub ui_layout: ui_layout::UiLayoutSettings,
 }
 
 #[cfg(feature = "gui")]
 impl Default for LaserBurnApp {
     fn default() -> Self {
         let (file_dialog_tx, file_dialog_rx) = std::sync::mpsc::channel();
+        let ui_layout = ui_layout::UiLayoutSettings::load_or_default();
         let mut app = Self {
             doc: Document::new("PhotonCAM_Project", 400.0, 400.0),
             active_tool: ActiveTool::Select,
             selected_shape_indices: Vec::new(),
             selected_layer: 0,
-            zoom: 1.6,
-            pan: egui::Vec2::new(120.0, 80.0),
+            zoom: ui_layout.zoom,
+            pan: egui::Vec2::new(ui_layout.pan_x, ui_layout.pan_y),
 
             drag_handle: DragHandle::None,
             drag_start_doc: None,
@@ -516,28 +561,33 @@ impl Default for LaserBurnApp {
             dragging_node_index: None,
 
             device: crate::device::DeviceManager::new(),
-            jog_step: 10.0,
-            jog_speed: 3000.0,
+            jog_step: ui_layout.jog_step,
+            jog_speed: ui_layout.jog_speed,
             command_input: "".to_string(),
             available_ports: Vec::new(),
 
-            show_connection_window: false,
-            show_settings_window: false,
-            show_web_remote_window: false,
+            show_properties_window: ui_layout.show_properties_window,
+            show_objects_window: ui_layout.show_objects_window,
+            show_job_window: ui_layout.show_job_window,
+            show_connection_window: ui_layout.show_connection_window,
+            show_settings_window: ui_layout.show_settings_window,
+            show_web_remote_window: ui_layout.show_web_remote_window,
             web_remote_port: 8080,
             web_remote_active: false,
             web_remote_stopper: None,
-            show_move_window: false,
-            show_camera_window: false,
-            show_text_dialog: false,
+            show_move_window: ui_layout.show_move_window,
+            show_camera_window: ui_layout.show_camera_window,
+            show_text_dialog: ui_layout.show_text_dialog,
             text_input: "Text".to_string(),
             text_font_size: 15.0,
             text_is_singleline: false,
-            text_font_path: crate::text::default_system_font(),
-            text_font_name: "Arial / System".to_string(),
+            text_font_path: "embedded:Caveat".to_string(),
+            text_font_name: "✍ Caveat (Luonnollinen käsiala / Puukaiverrus)".to_string(),
             text_pos_x: 60.0,
             text_pos_y: 60.0,
             text_align: crate::text::TextAlign::Left,
+            text_letter_spacing: 1.0,
+            text_line_spacing: 1.2,
             text_on_path_enabled: false,
             text_on_path_offset: 0.0,
             text_on_path_perpendicular: 0.0,
@@ -566,20 +616,20 @@ impl Default for LaserBurnApp {
             last_sim_version: u64::MAX,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            show_offset_window: false,
+            show_offset_window: ui_layout.show_offset_window,
             offset_distance: 2.0,
             offset_inward: false,
             offset_both: false,
             offset_delete_orig: false,
 
-            show_grid_array_window: false,
+            show_grid_array_window: ui_layout.show_grid_array_window,
             grid_columns: 3,
             grid_rows: 2,
             grid_spacing_x: 5.0,
             grid_spacing_y: 5.0,
             grid_use_spacing: true,
 
-            show_radial_array_window: false,
+            show_radial_array_window: ui_layout.show_radial_array_window,
             radial_count: 8,
             radial_total_angle: 360.0,
             radial_rotate_copies: true,
@@ -587,12 +637,12 @@ impl Default for LaserBurnApp {
             radial_center_y: 200.0,
             radial_center_auto: true,
 
-            show_device_profiles_window: false,
+            show_device_profiles_window: ui_layout.show_device_profiles_window,
             profile_new_name: String::new(),
 
-            length_unit: LengthUnit::Millimeters,
+            length_unit: ui_layout.length_unit,
 
-            show_trace_window: false,
+            show_trace_window: ui_layout.show_trace_window,
             trace_mode: crate::trace::TraceMode::Outline,
             trace_threshold: 128,
             trace_invert: false,
@@ -603,17 +653,18 @@ impl Default for LaserBurnApp {
             trace_preview_polylines: Vec::new(),
             trace_source_shape_idx: None,
 
-            show_material_test_window: false,
+            show_material_test_window: ui_layout.show_material_test_window,
             mat_test_rows: 5,
             mat_test_cols: 5,
-            mat_test_min_speed: 20.0,
-            mat_test_max_speed: 100.0,
-            mat_test_min_power: 15.0,
-            mat_test_max_power: 95.0,
+            mat_test_min_speed: 10.0,
+            mat_test_max_speed: 60.0,
+            mat_test_min_power: 20.0,
+            mat_test_max_power: 100.0,
             mat_test_box_size: 10.0,
             mat_test_is_engrave: true,
+            mat_test_speed_in_mm_min: false,
 
-            show_depth_test_window: false,
+            show_depth_test_window: ui_layout.show_depth_test_window,
             depth_test_type: DepthTestType::MultiPass,
             depth_test_steps: 6,
             depth_test_box_w: 16.0,
@@ -625,13 +676,13 @@ impl Default for LaserBurnApp {
             depth_test_interval: 0.08,
             depth_test_cross_hatch: true,
             depth_test_cut_outline: true,
-            show_traffic_panel: true,
-            hide_ok_in_traffic_log: false,
-            explain_traffic_codes: true,
+            show_traffic_panel: ui_layout.show_traffic_panel,
+            hide_ok_in_traffic_log: ui_layout.hide_ok_in_traffic_log,
+            explain_traffic_codes: ui_layout.explain_traffic_codes,
             #[cfg(target_os = "macos")]
             available_shortcuts: Vec::new(),
             material_lib: crate::material::MaterialLibrary::load_or_default(),
-            show_material_library: false,
+            show_material_library: ui_layout.show_material_library,
             mat_lib_search: String::new(),
             mat_lib_category_filter: "All Categories".to_string(),
             mat_lib_selected_category: None,
@@ -645,17 +696,30 @@ impl Default for LaserBurnApp {
             save_mat_thickness_label: "3.0 mm".to_string(),
             save_mat_op_name: "Clean Cut".to_string(),
             save_mat_notes: String::new(),
-            show_preview_window: false,
+            show_preview_window: ui_layout.show_preview_window,
             preview_progress: 0.0,
             preview_playing: false,
             preview_speed: 1.0,
             preview_job: None,
             preview_job_version: 0,
-            show_nesting_window: false,
+            show_nesting_window: ui_layout.show_nesting_window,
             nesting_options: crate::nesting::NestingOptions::default(),
             nesting_result: None,
+            show_box_maker_window: ui_layout.show_box_maker_window,
+            box_maker_params: crate::generator::BoxMakerParams::default(),
+            show_living_hinge_window: ui_layout.show_living_hinge_window,
+            living_hinge_params: crate::generator::LivingHingeParams::default(),
+            show_qr_code_window: ui_layout.show_qr_code_window,
+            qr_code_params: crate::generator::QrCodeParams::default(),
+            show_variable_text_window: ui_layout.show_variable_text_window,
+            variable_text_params: crate::generator::VariableTextParams::default(),
+            show_tools_palette: ui_layout.show_tools_palette,
+            detach_tools_window: ui_layout.detach_tools_window,
+            open_flyout: None,
+            last_flyout_anchor: None,
             file_dialog_tx,
             file_dialog_rx,
+            ui_layout,
         };
 
         app.doc.width = app.device.settings.bed_width;
@@ -675,7 +739,6 @@ impl Default for LaserBurnApp {
         app.text_font_size = 15.0;
         app.text_is_singleline = false;
         app.selected_layer = 0;
-        app.show_text_dialog = false;
 
         // Laser starts in safe OFF state with head at origin
         app.device.is_weak_light_on = false;
@@ -688,6 +751,130 @@ impl Default for LaserBurnApp {
 
 #[cfg(feature = "gui")]
 impl LaserBurnApp {
+    /// Creates a new LaserBurnApp initialized with eframe CreationContext and restored layout
+    pub fn new(cc: &eframe::CreationContext) -> Self {
+        let mut app = Self::default();
+        if let Some(storage) = cc.storage {
+            if let Some(saved) = eframe::get_value::<ui_layout::UiLayoutSettings>(storage, "photoncam_ui_layout") {
+                app.apply_ui_layout(saved);
+            }
+        }
+        app
+    }
+
+    /// Records an open window's position and size so it persists across runs
+    pub fn record_window_rect(&mut self, window_id: &str, rect: egui::Rect) {
+        self.ui_layout.window_rects.insert(
+            window_id.to_string(),
+            ui_layout::WindowRect {
+                x: rect.min.x,
+                y: rect.min.y,
+                width: rect.width(),
+                height: rect.height(),
+            },
+        );
+    }
+
+    /// Gets the saved or default position and size for a window
+    pub fn window_pos_size(
+        &self,
+        window_id: &str,
+        default_pos: [f32; 2],
+        default_size: [f32; 2],
+    ) -> ([f32; 2], [f32; 2]) {
+        if let Some(saved) = self.ui_layout.window_rects.get(window_id) {
+            ([saved.x, saved.y], [saved.width, saved.height])
+        } else {
+            (default_pos, default_size)
+        }
+    }
+
+    /// Captures the complete current UI layout state for saving
+    pub fn capture_ui_layout(&self) -> ui_layout::UiLayoutSettings {
+        let mut layout = self.ui_layout.clone();
+        layout.show_properties_window = self.show_properties_window;
+        layout.show_objects_window = self.show_objects_window;
+        layout.show_job_window = self.show_job_window;
+        layout.show_connection_window = self.show_connection_window;
+        layout.show_settings_window = self.show_settings_window;
+        layout.show_move_window = self.show_move_window;
+        layout.show_camera_window = self.show_camera_window;
+        layout.show_traffic_panel = self.show_traffic_panel;
+        layout.show_tools_palette = self.show_tools_palette;
+        layout.detach_tools_window = self.detach_tools_window;
+        layout.show_preview_window = self.show_preview_window;
+        layout.show_material_library = self.show_material_library;
+        layout.show_nesting_window = self.show_nesting_window;
+        layout.show_box_maker_window = self.show_box_maker_window;
+        layout.show_living_hinge_window = self.show_living_hinge_window;
+        layout.show_qr_code_window = self.show_qr_code_window;
+        layout.show_variable_text_window = self.show_variable_text_window;
+        layout.show_trace_window = self.show_trace_window;
+        layout.show_material_test_window = self.show_material_test_window;
+        layout.show_depth_test_window = self.show_depth_test_window;
+        layout.show_grid_array_window = self.show_grid_array_window;
+        layout.show_radial_array_window = self.show_radial_array_window;
+        layout.show_offset_window = self.show_offset_window;
+        layout.show_text_dialog = self.show_text_dialog;
+        layout.show_device_profiles_window = self.show_device_profiles_window;
+        layout.show_web_remote_window = self.show_web_remote_window;
+
+        layout.length_unit = self.length_unit;
+        layout.zoom = self.zoom;
+        layout.pan_x = self.pan.x;
+        layout.pan_y = self.pan.y;
+        layout.jog_step = self.jog_step;
+        layout.jog_speed = self.jog_speed;
+        layout.hide_ok_in_traffic_log = self.hide_ok_in_traffic_log;
+        layout.explain_traffic_codes = self.explain_traffic_codes;
+        layout
+    }
+
+    /// Applies a saved UI layout to active application fields
+    pub fn apply_ui_layout(&mut self, layout: ui_layout::UiLayoutSettings) {
+        self.show_properties_window = layout.show_properties_window;
+        self.show_objects_window = layout.show_objects_window;
+        self.show_job_window = layout.show_job_window;
+        self.show_connection_window = layout.show_connection_window;
+        self.show_settings_window = layout.show_settings_window;
+        self.show_move_window = layout.show_move_window;
+        self.show_camera_window = layout.show_camera_window;
+        self.show_traffic_panel = layout.show_traffic_panel;
+        self.show_tools_palette = layout.show_tools_palette;
+        self.detach_tools_window = layout.detach_tools_window;
+        self.show_preview_window = layout.show_preview_window;
+        self.show_material_library = layout.show_material_library;
+        self.show_nesting_window = layout.show_nesting_window;
+        self.show_box_maker_window = layout.show_box_maker_window;
+        self.show_living_hinge_window = layout.show_living_hinge_window;
+        self.show_qr_code_window = layout.show_qr_code_window;
+        self.show_variable_text_window = layout.show_variable_text_window;
+        self.show_trace_window = layout.show_trace_window;
+        self.show_material_test_window = layout.show_material_test_window;
+        self.show_depth_test_window = layout.show_depth_test_window;
+        self.show_grid_array_window = layout.show_grid_array_window;
+        self.show_radial_array_window = layout.show_radial_array_window;
+        self.show_offset_window = layout.show_offset_window;
+        self.show_text_dialog = layout.show_text_dialog;
+        self.show_device_profiles_window = layout.show_device_profiles_window;
+        self.show_web_remote_window = layout.show_web_remote_window;
+
+        self.length_unit = layout.length_unit;
+        self.zoom = layout.zoom;
+        self.pan = egui::Vec2::new(layout.pan_x, layout.pan_y);
+        self.jog_step = layout.jog_step;
+        self.jog_speed = layout.jog_speed;
+        self.hide_ok_in_traffic_log = layout.hide_ok_in_traffic_log;
+        self.explain_traffic_codes = layout.explain_traffic_codes;
+        self.ui_layout = layout;
+    }
+
+    /// Saves the current UI layout to disk immediately
+    pub fn save_ui_layout_to_disk(&self) {
+        let layout = self.capture_ui_layout();
+        let _ = layout.save_to_disk();
+    }
+
     /// Returns "Cmd" on macOS and "Ctrl" on Windows / Linux for native shortcut displays
     pub fn cmd_key() -> &'static str {
         if cfg!(target_os = "macos") {
@@ -1012,12 +1199,14 @@ impl LaserBurnApp {
         let box_sz = self.mat_test_box_size.clamp(4.0, 40.0);
         let gap = (box_sz * 0.30).max(2.5);
 
+        let unit_str = if self.mat_test_speed_in_mm_min { "mm/min" } else { "mm/s" };
         let min_spd = self.mat_test_min_speed.min(self.mat_test_max_speed).max(1.0);
         let max_spd = self.mat_test_max_speed.max(self.mat_test_min_speed).max(1.0);
         let min_pwr = self.mat_test_min_power.min(self.mat_test_max_power).clamp(1.0, 100.0);
         let max_pwr = self.mat_test_max_power.max(self.mat_test_min_power).clamp(1.0, 100.0);
 
-        let start_x = 35.0;
+        let label_margin = if self.mat_test_speed_in_mm_min { 44.0 } else { 32.0 };
+        let start_x = 10.0 + label_margin;
         let start_y = 32.0;
 
         let mut new_sel = Vec::new();
@@ -1033,9 +1222,9 @@ impl LaserBurnApp {
         }
 
         let title_str = if self.mat_test_is_engrave {
-            format!("MATERIAL TEST (GRAYSCALE / CERAMIC) {:.0}-{:.0}% | {:.0}-{:.0}mm/s", min_pwr, max_pwr, min_spd, max_spd)
+            format!("MATERIAL TEST (ENGRAVE) {:.0}-{:.0}% | {:.0}-{:.0} {}", min_pwr, max_pwr, min_spd, max_spd, unit_str)
         } else {
-            format!("CUT TEST {:.0}-{:.0}% | {:.0}-{:.0}mm/s", min_pwr, max_pwr, min_spd, max_spd)
+            format!("CUT TEST {:.0}-{:.0}% | {:.0}-{:.0} {}", min_pwr, max_pwr, min_spd, max_spd, unit_str)
         };
         if let Ok(polys) = crate::text::generate_text_polylines(&crate::text::TextOptions {
             text: title_str,
@@ -1084,7 +1273,7 @@ impl LaserBurnApp {
             }
         }
 
-        // Rows (Speed mm/s)
+        // Rows (Speed)
         for r in 0..rows {
             let t_row = if rows > 1 { r as f64 / (rows - 1) as f64 } else { 0.0 };
             let spd = min_spd + t_row * (max_spd - min_spd);
@@ -1092,10 +1281,10 @@ impl LaserBurnApp {
 
             // Row label on left
             if let Ok(polys) = crate::text::generate_text_polylines(&crate::text::TextOptions {
-                text: format!("{:.0}mm/s", spd),
+                text: format!("{:.0} {}", spd, unit_str),
                 font_type: crate::text::FontType::SingleLine,
                 font_size_mm: (box_sz * 0.30).clamp(2.5, 4.8),
-                x: (start_x - 26.0).max(2.0),
+                x: (start_x - label_margin + 2.0).max(2.0),
                 y: ry + box_sz * 0.65,
                 align: crate::text::TextAlign::Left,
                 letter_spacing: 1.0,
@@ -1111,16 +1300,18 @@ impl LaserBurnApp {
                 }
             }
 
+            let internal_spd = if self.mat_test_speed_in_mm_min { spd / 60.0 } else { spd };
+
             if self.mat_test_is_engrave {
                 // Use 1 layer per row (speed) configured as GrayscalePower (0%..100%) so all columns in this row
                 // burn at the exact row speed with each column's exact analog PWM power!
                 let layer_idx = (r + 1).min(29);
                 let l = self.doc.get_or_create_layer(layer_idx);
-                l.name = format!("Row {} ({:.0} mm/s)", r + 1, spd);
+                l.name = format!("Row {} ({:.0} {})", r + 1, spd, unit_str);
                 l.output = true;
                 l.cut_setting.mode = CutMode::Image;
                 l.cut_setting.dither_mode = DitherMode::GrayscalePower;
-                l.cut_setting.speed = spd;
+                l.cut_setting.speed = internal_spd;
                 l.cut_setting.power_min = 0.0;
                 l.cut_setting.power_max = 100.0;
                 l.cut_setting.invert_image = false;
@@ -1168,10 +1359,10 @@ impl LaserBurnApp {
                     let cx = start_x + c as f64 * (box_sz + gap);
                     let layer_idx = ((r * cols + c) % 29) + 1;
                     let l = self.doc.get_or_create_layer(layer_idx);
-                    l.name = format!("{:.0}mm/s {:.0}%", spd, pwr);
+                    l.name = format!("{:.0} {} {:.0}%", spd, unit_str, pwr);
                     l.output = true;
                     l.cut_setting.mode = CutMode::Line;
-                    l.cut_setting.speed = spd;
+                    l.cut_setting.speed = internal_spd;
                     l.cut_setting.power_max = pwr;
 
                     self.doc.add_shape(Shape::Rect {
@@ -1191,8 +1382,8 @@ impl LaserBurnApp {
         self.image_textures.clear();
         self.doc_version = self.doc_version.wrapping_add(1);
         self.status_msg = format!(
-            "Generated {}x{} Material Test Matrix ({:.0}-{:.0}% Power, {:.0}-{:.0} mm/s Speed)",
-            rows, cols, min_pwr, max_pwr, min_spd, max_spd
+            "Generated {}x{} Material Test Matrix ({:.0}-{:.0}% Power, {:.0}-{:.0} {} Speed)",
+            rows, cols, min_pwr, max_pwr, min_spd, max_spd, unit_str
         );
     }
 
@@ -2614,17 +2805,14 @@ impl LaserBurnApp {
             .filter(|&i| i < self.doc.shapes.len())
             .collect();
 
-        // Allow self-union on a single Group (e.g. overlapping text / grouped shapes)
+        // Allow self-union / weld on a single Group (e.g. overlapping text / grouped shapes)
         if valid_indices.len() == 1 && op == crate::geometry::BooleanOp::Union {
             let idx = valid_indices[0];
             if let Shape::Group { ref shapes, locked, layer_index } = self.doc.shapes[idx].clone() {
                 if shapes.len() >= 2 {
                     self.push_undo();
-                    let mut acc = shapes[0].to_polylines();
-                    for s in &shapes[1..] {
-                        let b = s.to_polylines();
-                        acc = crate::geometry::boolean_op_polylines(&acc, &b, crate::geometry::BooleanOp::Union);
-                    }
+                    let all_polys = self.doc.shapes[idx].to_polylines();
+                    let acc = crate::geometry::weld_polylines(&all_polys);
                     if !acc.is_empty() {
                         let new_shape = if acc.len() == 1 {
                             Shape::Path {
@@ -2669,11 +2857,20 @@ impl LaserBurnApp {
         });
 
         if any_closed || op != crate::geometry::BooleanOp::Union {
-            let mut acc = self.doc.shapes[first_idx].to_polylines();
-            for &idx in &valid_indices[1..] {
-                let b_polys = self.doc.shapes[idx].to_polylines();
-                acc = crate::geometry::boolean_op_polylines(&acc, &b_polys, op);
-            }
+            let acc = if op == crate::geometry::BooleanOp::Union {
+                let mut all_polys = Vec::new();
+                for &idx in &valid_indices {
+                    all_polys.extend(self.doc.shapes[idx].to_polylines());
+                }
+                crate::geometry::weld_polylines(&all_polys)
+            } else {
+                let mut acc = self.doc.shapes[first_idx].to_polylines();
+                for &idx in &valid_indices[1..] {
+                    let b_polys = self.doc.shapes[idx].to_polylines();
+                    acc = crate::geometry::boolean_op_polylines(&acc, &b_polys, op);
+                }
+                acc
+            };
 
             // Remove original selected shapes in descending index order
             let mut to_remove = valid_indices.clone();
@@ -3093,8 +3290,8 @@ impl LaserBurnApp {
             x: self.text_pos_x,
             y: self.text_pos_y,
             align: self.text_align,
-            letter_spacing: 1.0,
-            line_spacing: 1.2,
+            letter_spacing: self.text_letter_spacing,
+            line_spacing: self.text_line_spacing,
         };
 
         let polylines_res = if self.text_on_path_enabled {
@@ -3435,6 +3632,15 @@ impl LaserBurnApp {
                 self.last_applied_calibration = None;
                 self.status_msg = "Bed overlay updated.".to_string();
             }
+        } else if self.camera_manager.is_network_camera_selected() {
+            if let Some(f) = self.camera_manager.take_snapshot() {
+                self.save_bed_snapshot_to_disk(&f);
+                self.last_raw_frame = Some(f);
+                self.last_applied_calibration = None;
+                self.status_msg = "Bed overlay updated from Raspberry Pi camera.".to_string();
+            } else {
+                self.status_msg = self.camera_manager.status_message.clone();
+            }
         } else {
             let initial = self.camera_manager.get_latest_frame().map(|f| f.frame_number).unwrap_or(0);
             self.camera_manager.start_stream();
@@ -3599,6 +3805,9 @@ impl LaserBurnApp {
 
         let mut opt = CutOptimizer::new();
         opt.default_kerf = self.device.settings.default_kerf;
+        opt.inner_cuts_first = self.device.settings.opt_inner_cuts_first;
+        opt.minimize_travel = self.device.settings.opt_minimize_travel;
+        opt.allow_reversal = self.device.settings.opt_allow_reversal;
         let job = opt.optimize(&self.doc);
 
         let mut cfg = GCodeConfig::default();
@@ -3615,11 +3824,12 @@ impl LaserBurnApp {
 
         let est = self.get_job_estimate();
         self.device.start_job(&gcode, est.total_estimated_time_sec);
+        self.show_job_window = true;
         self.status_msg = format!("Cut job started ({} paths, ~{})...", job.paths.len(), est.formatted_time);
     }
 
     /// Theme-aware green accent color for labels on either Dark or Light backgrounds
-    fn color_green(&self) -> egui::Color32 {
+    pub(crate) fn color_green(&self) -> egui::Color32 {
         if self.device.settings.dark_mode {
             egui::Color32::from_rgb(75, 225, 105)
         } else {
@@ -3628,7 +3838,7 @@ impl LaserBurnApp {
     }
 
     /// Theme-aware orange/amber accent color for labels on either Dark or Light backgrounds
-    fn color_orange(&self) -> egui::Color32 {
+    pub(crate) fn color_orange(&self) -> egui::Color32 {
         if self.device.settings.dark_mode {
             egui::Color32::from_rgb(255, 185, 50)
         } else {
@@ -3665,7 +3875,7 @@ impl LaserBurnApp {
     }
 
     /// Theme-aware blue/cyan accent color for labels on either Dark or Light backgrounds
-    fn color_blue(&self) -> egui::Color32 {
+    pub(crate) fn color_blue(&self) -> egui::Color32 {
         if self.device.settings.dark_mode {
             egui::Color32::from_rgb(85, 200, 255)
         } else {
@@ -3674,7 +3884,7 @@ impl LaserBurnApp {
     }
 
     /// Theme-aware red accent color for labels on either Dark or Light backgrounds
-    fn color_red(&self) -> egui::Color32 {
+    pub(crate) fn color_red(&self) -> egui::Color32 {
         if self.device.settings.dark_mode {
             egui::Color32::from_rgb(255, 95, 95)
         } else {
@@ -3737,14 +3947,17 @@ impl LaserBurnApp {
         let color_blue = self.color_blue();
         let lang = self.device.settings.language;
         let tr = |k| crate::i18n::t(k, lang);
+        let (def_pos, def_size) = self.window_pos_size("material_library_dialog", [100.0, 60.0], [820.0, 560.0]);
 
-        egui::Window::new(tr("Material Library & Database"))
+        let resp = egui::Window::new(tr("Material Library & Database"))
+            .id(egui::Id::new("material_library_dialog"))
             .open(&mut is_open)
-            .default_size([820.0, 560.0])
+            .default_pos(def_pos)
+            .default_size(def_size)
             .min_width(680.0)
             .min_height(460.0)
             .resizable(true)
-            .collapsible(false)
+            .collapsible(true)
             .show(ctx, |ui| {
                 // Top Bar: Search, Category Filter, and Action Buttons
                 ui.horizontal(|ui| {
@@ -3832,16 +4045,16 @@ impl LaserBurnApp {
                                                         && selected_op.as_deref() == Some(&op.name);
 
                                                     let icon = match op.cut_setting.mode {
-                                                        crate::document::CutMode::Line => "✂",
-                                                        crate::document::CutMode::Fill => "⬛",
-                                                        crate::document::CutMode::OffsetFill => "🔲",
-                                                        crate::document::CutMode::Image => "🖼",
+                                                        crate::document::CutMode::Line => "[Line]",
+                                                        crate::document::CutMode::Fill => "[Fill]",
+                                                        crate::document::CutMode::OffsetFill => "[Offset]",
+                                                        crate::document::CutMode::Image => "[Image]",
                                                     };
 
                                                     if ui.selectable_label(is_sel, format!("{} {}", icon, op.name)).clicked() {
                                                         new_selection = Some((mat.category.clone(), mat.name.clone(), thick.thickness_mm, op.name.clone()));
                                                     }
-                                                    ui.label(egui::RichText::new(format!("  📁 {} • 📦 {} • {}", mat.category, mat.name, thick.label)).small().weak());
+                                                    ui.label(egui::RichText::new(format!("  {} • {} • {}", mat.category, mat.name, thick.label)).small().weak());
                                                 }
                                             }
                                         }
@@ -3879,10 +4092,10 @@ impl LaserBurnApp {
                                                             ui.horizontal(|ui| {
                                                                 ui.add_space(12.0);
                                                                 let icon = match op.cut_setting.mode {
-                                                                    crate::document::CutMode::Line => "✂",
-                                                                    crate::document::CutMode::Fill => "⬛",
-                                                                    crate::document::CutMode::OffsetFill => "🔲",
-                                                                    crate::document::CutMode::Image => "🖼",
+                                                                    crate::document::CutMode::Line => "[Line]",
+                                                                    crate::document::CutMode::Fill => "[Fill]",
+                                                                    crate::document::CutMode::OffsetFill => "[Offset]",
+                                                                    crate::document::CutMode::Image => "[Image]",
                                                                 };
                                                                 if ui.selectable_label(is_sel, format!("{} {}", icon, op.name)).clicked() {
                                                                     new_selection = Some((category.clone(), mat.name.clone(), thick.thickness_mm, op.name.clone()));
@@ -4001,7 +4214,7 @@ impl LaserBurnApp {
                             if !op.notes.is_empty() {
                                 ui.add_space(8.0);
                                 ui.group(|ui| {
-                                    ui.label(egui::RichText::new("💡 Tips & Operator Notes:").strong());
+                                    ui.label(egui::RichText::new("Tips & Operator Notes:").strong());
                                     ui.label(egui::RichText::new(&op.notes).small());
                                 });
                             }
@@ -4023,7 +4236,7 @@ impl LaserBurnApp {
 
                             ui.add_space(6.0);
 
-                            if ui.button("🧪 Generate Material Test Grid Around Settings")
+                            if ui.button("Generate Material Test Grid Around Settings")
                                 .on_hover_text("Open Material Test Generator prepopulated with speed and power centered around this preset")
                                 .clicked()
                             {
@@ -4044,6 +4257,9 @@ impl LaserBurnApp {
                 });
             });
 
+        if let Some(r) = resp {
+            self.record_window_rect("material_library_dialog", r.response.rect);
+        }
         self.mat_lib_search = search;
         self.mat_lib_category_filter = cat_filter;
         self.show_material_library = is_open;
@@ -4118,12 +4334,15 @@ impl LaserBurnApp {
 
         let lang = self.device.settings.language;
         let tr = |k| crate::i18n::t(k, lang);
+        let (def_pos, def_size) = self.window_pos_size("save_material_dialog", [150.0, 100.0], [380.0, 360.0]);
 
-        egui::Window::new(tr("Save Layer to Material Library"))
+        let resp = egui::Window::new(tr("Save Layer to Material Library"))
+            .id(egui::Id::new("save_material_dialog"))
             .open(&mut is_open)
-            .collapsible(false)
+            .collapsible(true)
             .resizable(false)
-            .default_width(380.0)
+            .default_pos(def_pos)
+            .default_size(def_size)
             .show(ctx, |ui| {
                 ui.heading("Save Preset to Library");
                 ui.label(egui::RichText::new("Saves the active layer's cut speed, power, passes, and air assist into your material database.").small().weak());
@@ -4174,6 +4393,10 @@ impl LaserBurnApp {
                     }
                 });
             });
+
+        if let Some(r) = resp {
+            self.record_window_rect("save_material_dialog", r.response.rect);
+        }
 
         if cancel_clicked {
             is_open = false;
@@ -4334,7 +4557,13 @@ impl LaserBurnApp {
         let tr = |k| crate::i18n::t(k, lang);
 
         if self.preview_job.is_none() || self.preview_job_version != self.doc_version {
-            self.preview_job = Some(PreviewJobData::build(&self.doc, self.device.settings.default_kerf));
+            self.preview_job = Some(PreviewJobData::build(
+                &self.doc,
+                self.device.settings.default_kerf,
+                self.device.settings.opt_inner_cuts_first,
+                self.device.settings.opt_minimize_travel,
+                self.device.settings.opt_allow_reversal,
+            ));
             self.preview_job_version = self.doc_version;
         }
 
@@ -4354,9 +4583,12 @@ impl LaserBurnApp {
         }
 
         let mut is_open = true;
-        egui::Window::new(tr("Laser Cut Preview & Simulation"))
+        let (def_pos, def_size) = self.window_pos_size("cut_preview_dialog", [120.0, 60.0], [720.0, 530.0]);
+        let resp = egui::Window::new(tr("Laser Cut Preview & Simulation"))
+            .id(egui::Id::new("cut_preview_dialog"))
             .open(&mut is_open)
-            .default_size([720.0, 530.0])
+            .default_pos(def_pos)
+            .default_size(def_size)
             .resizable(true)
             .show(ctx, |ui| {
                 // Top control bar: Play, Pause, Rewind, Speeds
@@ -4431,6 +4663,25 @@ impl LaserBurnApp {
                         .small()
                         .weak(),
                     );
+                });
+
+                // Optimization Controls Toolbar
+                ui.horizontal(|ui| {
+                    let mut recompute = false;
+                    if ui.checkbox(&mut self.device.settings.opt_inner_cuts_first, tr("Inner Cuts First"))
+                        .on_hover_text("Cut nested holes and inside contours before outer perimeters").changed() {
+                        recompute = true;
+                    }
+                    if ui.checkbox(&mut self.device.settings.opt_minimize_travel, tr("Minimize Travel (TSP)"))
+                        .on_hover_text("Sort paths with nearest-neighbor search and rotate closed cut starts to minimize rapid non-cutting moves").changed() {
+                        recompute = true;
+                    }
+                    ui.checkbox(&mut self.device.settings.opt_show_cut_order, tr("Show Cut Order Badges"))
+                        .on_hover_text("Display numbered 1, 2, 3... sequence badges at toolpath start locations");
+
+                    if recompute {
+                        self.preview_job = None;
+                    }
                 });
 
                 ui.separator();
@@ -4551,6 +4802,28 @@ impl LaserBurnApp {
                         egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 180)),
                     );
 
+                    // Render Cut Order Badges if enabled
+                    if self.device.settings.opt_show_cut_order {
+                        for (start_pt, order_idx, is_inner, _depth) in &job.path_starts {
+                            let badge_pos = to_scr(*start_pt);
+                            let bg_color = if *is_inner {
+                                egui::Color32::from_rgb(235, 120, 20) // Orange/Amber for inner holes
+                            } else {
+                                egui::Color32::from_rgb(30, 140, 230) // Blue for outer perimeters
+                            };
+                            let radius = if *order_idx < 10 { 7.5 } else if *order_idx < 100 { 9.0 } else { 11.0 };
+                            painter.circle_filled(badge_pos, radius, bg_color);
+                            painter.circle_stroke(badge_pos, radius, egui::Stroke::new(1.0_f32, egui::Color32::WHITE));
+                            painter.text(
+                                badge_pos,
+                                egui::Align2::CENTER_CENTER,
+                                format!("{}", order_idx),
+                                egui::FontId::monospace(10.0),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
+
                     // Coordinate readout
                     let coord_text = format!("X: {:.1} mm  Y: {:.1} mm", laser_head.x, laser_head.y);
                     painter.text(
@@ -4563,6 +4836,9 @@ impl LaserBurnApp {
                 }
             });
 
+        if let Some(r) = resp {
+            self.record_window_rect("cut_preview_dialog", r.response.rect);
+        }
         if !is_open {
             self.show_preview_window = false;
             self.preview_playing = false;
@@ -4581,10 +4857,13 @@ impl LaserBurnApp {
         let mut is_open = true;
         let mut do_apply = false;
         let mut do_run = false;
+        let (def_pos, def_size) = self.window_pos_size("auto_nesting_dialog", [140.0, 70.0], [440.0, 460.0]);
 
-        egui::Window::new(tr("Auto-Nest Materials Optimizer"))
+        let resp = egui::Window::new(tr("Auto-Nest Materials Optimizer"))
+            .id(egui::Id::new("auto_nesting_dialog"))
             .open(&mut is_open)
-            .default_size([440.0, 460.0])
+            .default_pos(def_pos)
+            .default_size(def_size)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.heading(tr("Auto-Nest (Material Packing)"));
@@ -4646,7 +4925,7 @@ impl LaserBurnApp {
 
                 ui.horizontal(|ui| {
                     let run_btn = egui::Button::new(
-                        egui::RichText::new(tr("⚡ Run Auto-Nesting")).strong().color(egui::Color32::WHITE),
+                        egui::RichText::new(tr("Run Auto-Nesting")).strong().color(egui::Color32::WHITE),
                     ).fill(egui::Color32::from_rgb(0, 120, 200));
 
                     if ui.add_enabled(can_run, run_btn).clicked() {
@@ -4700,6 +4979,9 @@ impl LaserBurnApp {
                 }
             });
 
+        if let Some(r) = resp {
+            self.record_window_rect("auto_nesting_dialog", r.response.rect);
+        }
         if !is_open {
             self.show_nesting_window = false;
         }
@@ -4741,10 +5023,13 @@ impl LaserBurnApp {
         let mut is_open = true;
         let mut do_gen = false;
         let mut do_close = false;
+        let (def_pos, def_size) = self.window_pos_size("depth_test_dialog", [160.0, 80.0], [450.0, 480.0]);
 
-        egui::Window::new(tr("Engraving Depth Test Generator"))
+        let resp = egui::Window::new(tr("Engraving Depth Test Generator"))
+            .id(egui::Id::new("depth_test_dialog"))
             .open(&mut is_open)
-            .default_width(450.0)
+            .default_pos(def_pos)
+            .default_size(def_size)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.heading(tr("Engraving Depth Test (Caliper Calibration)"));
@@ -4852,6 +5137,9 @@ impl LaserBurnApp {
                 });
             });
 
+        if let Some(r) = resp {
+            self.record_window_rect("depth_test_dialog", r.response.rect);
+        }
         if do_gen {
             self.generate_depth_test_grid();
         }
@@ -5013,6 +5301,9 @@ impl eframe::App for LaserBurnApp {
                     };
                     let mut opt = CutOptimizer::new();
                     opt.default_kerf = self.device.settings.default_kerf;
+                    opt.inner_cuts_first = self.device.settings.opt_inner_cuts_first;
+                    opt.minimize_travel = self.device.settings.opt_minimize_travel;
+                    opt.allow_reversal = self.device.settings.opt_allow_reversal;
                     let job = opt.optimize(&self.doc);
                     let gen = GCodeGenerator::new(GCodeConfig::default());
                     let gcode = gen.generate(&self.doc, &job);
@@ -5030,6 +5321,9 @@ impl eframe::App for LaserBurnApp {
                     };
                     let mut opt = CutOptimizer::new();
                     opt.default_kerf = self.device.settings.default_kerf;
+                    opt.inner_cuts_first = self.device.settings.opt_inner_cuts_first;
+                    opt.minimize_travel = self.device.settings.opt_minimize_travel;
+                    opt.allow_reversal = self.device.settings.opt_allow_reversal;
                     let job = opt.optimize(&self.doc);
                     let gen = RuidaGenerator::new();
                     let bytes = gen.generate_rd(&self.doc, &job);
@@ -5593,6 +5887,45 @@ impl eframe::App for LaserBurnApp {
                     }
                 });
 
+                ui.menu_button(self.tr("View"), |ui| {
+                    let tools_lbl = self.tr("Tool Palette (V2)");
+                    ui.checkbox(&mut self.show_tools_palette, tools_lbl);
+                    ui.separator();
+                    let prop_lbl = self.tr("Properties & Layers");
+                    ui.checkbox(&mut self.show_properties_window, prop_lbl);
+                    let obj_lbl = self.tr("Objects List");
+                    ui.checkbox(&mut self.show_objects_window, obj_lbl);
+                    let job_lbl = self.tr("Job Control");
+                    ui.checkbox(&mut self.show_job_window, job_lbl);
+                    let move_lbl = self.tr("Laser Control & Jogging");
+                    ui.checkbox(&mut self.show_move_window, move_lbl);
+                    let traffic_lbl = self.tr("Data Traffic (TX / RX)");
+                    ui.checkbox(&mut self.show_traffic_panel, traffic_lbl);
+                    ui.separator();
+                    if ui.button(self.tr("Fit to View")).clicked() {
+                        self.zoom = 1.8;
+                        self.pan = egui::Vec2::new(100.0, 80.0);
+                        ui.close_menu();
+                    }
+                    if ui.button(self.tr("Zoom In")).clicked() {
+                        self.zoom = (self.zoom * 1.25).clamp(0.2, 20.0);
+                        ui.close_menu();
+                    }
+                    if ui.button(self.tr("Zoom Out")).clicked() {
+                        self.zoom = (self.zoom * 0.8).clamp(0.2, 20.0);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    let cam_bg_lbl = self.tr("Camera Background on Canvas");
+                    if ui.checkbox(&mut self.camera_calibration.show_on_canvas, cam_bg_lbl).changed() {
+                        let _ = self.camera_calibration.save();
+                    }
+                    let cam_grid_lbl = self.tr("Camera Alignment Grid");
+                    if ui.checkbox(&mut self.camera_calibration.show_guide_grid, cam_grid_lbl).changed() {
+                        let _ = self.camera_calibration.save();
+                    }
+                });
+
                 ui.menu_button(self.tr("Laser"), |ui| {
                     if ui.button(self.tr("Material Library (Presets)...")).clicked() {
                         self.show_material_library = true;
@@ -5646,7 +5979,7 @@ impl eframe::App for LaserBurnApp {
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("🌐 Web Remote & iPad Bridge...").clicked() {
+                    if ui.button(self.tr("Web Remote & iPad Bridge...")).clicked() {
                         self.show_web_remote_window = true;
                         ui.close_menu();
                     }
@@ -5654,6 +5987,39 @@ impl eframe::App for LaserBurnApp {
                     let traffic_lbl = if self.show_traffic_panel { self.tr("Hide Data Traffic Log Panel") } else { self.tr("Show Data Traffic Log Panel") };
                     if ui.button(traffic_lbl).clicked() {
                         self.show_traffic_panel = !self.show_traffic_panel;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button(self.tr("Generators"), |ui| {
+                    if ui.button(self.tr("Finger Joint Box Maker...")).clicked() {
+                        self.show_box_maker_window = true;
+                        ui.close_menu();
+                    }
+                    if ui.button(self.tr("Living Hinge...")).clicked() {
+                        self.show_living_hinge_window = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(self.tr("Vector QR Code...")).clicked() {
+                        self.show_qr_code_window = true;
+                        ui.close_menu();
+                    }
+                    if ui.button(self.tr("Batch Serial Numbers & Badges...")).clicked() {
+                        self.show_variable_text_window = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(self.tr("Auto-Nest Shapes...")).clicked() {
+                        self.show_nesting_window = true;
+                        ui.close_menu();
+                    }
+                    if ui.button(self.tr("Material Test Generator (Power vs. Speed)...")).clicked() {
+                        self.show_material_test_window = true;
+                        ui.close_menu();
+                    }
+                    if ui.button(self.tr("Engraving Depth Test Generator (Caliper)...")).clicked() {
+                        self.show_depth_test_window = true;
                         ui.close_menu();
                     }
                 });
@@ -5718,8 +6084,8 @@ impl eframe::App for LaserBurnApp {
                 });
                 ui.separator();
                 let unit_label = match self.length_unit {
-                    LengthUnit::Millimeters => "📏 mm",
-                    LengthUnit::Inches => "📏 in",
+                    LengthUnit::Millimeters => "mm",
+                    LengthUnit::Inches => "in",
                 };
                 ui.menu_button(egui::RichText::new(unit_label).strong(), |ui| {
                     for &u in LengthUnit::ALL {
@@ -5731,7 +6097,7 @@ impl eframe::App for LaserBurnApp {
                 });
                 ui.separator();
                 let web_status_color = if self.web_remote_active { egui::Color32::from_rgb(0, 230, 118) } else { egui::Color32::from_rgb(0, 229, 255) };
-                if ui.button(egui::RichText::new("🌐 Web Remote").strong().color(web_status_color)).on_hover_text("Open Web Remote & iPad Bridge control").clicked() {
+                if ui.button(egui::RichText::new("Web Remote").strong().color(web_status_color)).on_hover_text("Open Web Remote & iPad Bridge control").clicked() {
                     self.show_web_remote_window = true;
                 }
                 ui.separator();
@@ -5739,304 +6105,6 @@ impl eframe::App for LaserBurnApp {
                 ui.label(egui::RichText::new(format!("({} | {}+{}: {})", tr("Arrows: Jog Laser"), cmd, tr("Arrows"), tr("Nudge Selection"))).italics().color(egui::Color32::GRAY));
             });
 
-            ui.separator();
-
-            // Main Action Toolbar (Wraps cleanly if screen is smaller)
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.active_tool, ActiveTool::Select, tr("Select / Move"));
-                let node_btn = ui.selectable_value(&mut self.active_tool, ActiveTool::NodeEdit, tr("Edit Nodes (N)"));
-                if node_btn.clicked() {
-                    self.convert_selected_to_path();
-                }
-                ui.selectable_value(&mut self.active_tool, ActiveTool::DrawRect, tr("Rect"));
-                ui.selectable_value(&mut self.active_tool, ActiveTool::DrawCircle, tr("Circle / Oval"));
-                ui.selectable_value(&mut self.active_tool, ActiveTool::DrawLine, tr("Line"));
-                ui.selectable_value(&mut self.active_tool, ActiveTool::DrawText, tr("Text"));
-
-                if ui.button(tr("Import File")).on_hover_text(format!("Import DXF, PDF, SVG vector or PNG, JPG image ({}+I)", cmd)).clicked() {
-                    self.prompt_import_image(ctx);
-                }
-
-                ui.separator();
-
-                // Undo / Redo & Clipboard Operations
-                let has_selection = !self.selected_shape_indices.is_empty();
-                let multi_selected = self.selected_shape_indices.len() >= 2;
-                let has_clipboard = !self.clipboard_shapes.is_empty();
-                let can_undo = !self.undo_stack.is_empty();
-                let can_redo = !self.redo_stack.is_empty();
-
-                if ui.add_enabled(can_undo, egui::Button::new(tr("↩ Undo"))).on_hover_text(format!("Undo last edit ({}+Z)", cmd)).clicked() {
-                    self.undo();
-                }
-                if ui.add_enabled(can_redo, egui::Button::new(tr("↪ Redo"))).on_hover_text(format!("Redo edit ({}+Shift+Z)", cmd)).clicked() {
-                    self.redo();
-                }
-
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Copy"))).on_hover_text(format!("Copy selected shapes to clipboard ({}+C)", cmd)).clicked() {
-                    self.copy_selected();
-                }
-                if ui.add_enabled(has_clipboard, egui::Button::new(tr("Paste"))).on_hover_text(format!("Paste shapes from clipboard ({}+V)", cmd)).clicked() {
-                    self.paste();
-                }
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Duplicate"))).on_hover_text(format!("Duplicate selected shapes ({}+D)", cmd)).clicked() {
-                    self.duplicate_selected();
-                }
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Delete"))).on_hover_text("Delete selected shapes (Backspace/Delete)").clicked() {
-                    self.delete_selected();
-                }
-
-                ui.separator();
-
-                // Offset, Group, Ungroup, Lock, Weld Buttons
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Offset"))).on_hover_text("Create outward/inward contour offset around selected shapes").clicked() {
-                    self.show_offset_window = true;
-                }
-                if ui.add_enabled(multi_selected, egui::Button::new(tr("Group"))).on_hover_text(format!("Group selected shapes into a single item ({}+G)", cmd)).clicked() {
-                    self.group_selected();
-                }
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Ungroup"))).on_hover_text(format!("Ungroup selected shapes into separate items ({}+U)", cmd)).clicked() {
-                    self.ungroup_selected();
-                }
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Weld"))).on_hover_text("Boolean Union / Weld overlapping shapes into a single outline").clicked() {
-                    self.boolean_selected(crate::geometry::BooleanOp::Union);
-                }
-                if ui.add_enabled(multi_selected, egui::Button::new(tr("Subtract"))).on_hover_text("Boolean Subtract (A - B): subtract 2nd selected shape from 1st selected shape").clicked() {
-                    self.boolean_selected(crate::geometry::BooleanOp::Subtract);
-                }
-                if ui.add_enabled(multi_selected, egui::Button::new(tr("Intersect"))).on_hover_text("Boolean Intersect: keep only the overlapping region of selected shapes").clicked() {
-                    self.boolean_selected(crate::geometry::BooleanOp::Intersect);
-                }
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Grid Array"))).on_hover_text("Duplicate selected shape(s) into a matrix of rows and columns").clicked() {
-                    self.show_grid_array_window = true;
-                }
-                if ui.add_enabled(has_selection, egui::Button::new(tr("Radial Array"))).on_hover_text("Duplicate selected shape(s) in a circular pattern around a center point").clicked() {
-                    self.show_radial_array_window = true;
-                }
-                if ui.add_enabled(!self.doc.shapes.is_empty(), egui::Button::new(tr("⚡ Nest"))).on_hover_text("Automatically pack and nest parts onto sheet (minimize material waste)").clicked() {
-                    self.show_nesting_window = true;
-                }
-                let is_image_sel = self.selected_shape_indices.iter().any(|&i| i < self.doc.shapes.len() && matches!(self.doc.shapes[i], Shape::Image { .. }));
-                if ui.add_enabled(is_image_sel, egui::Button::new(tr("Trace Image"))).on_hover_text("Vectorize selected raster image into cutting / engraving paths").clicked() {
-                    self.open_trace_dialog();
-                }
-
-                // Lock toggle button
-                if has_selection {
-                    let is_locked = self.selected_shape_indices.iter().any(|&i| i < self.doc.shapes.len() && self.doc.shapes[i].is_locked());
-                    let lock_btn_text = if is_locked { format!("{} ({}+L)", tr("Unlock"), cmd) } else { format!("{} ({}+L)", tr("Lock"), cmd) };
-                    if ui.button(lock_btn_text).on_hover_text("Lock or unlock selected shapes in place").clicked() {
-                        self.toggle_lock_selected();
-                    }
-                }
-
-                ui.separator();
-
-                if ui.button(tr("Material Library")).on_hover_text("Open Material Library presets (Cut, Engrave, Score for Wood, Tiles, Acrylic, etc.)").clicked() {
-                    self.show_material_library = true;
-                }
-
-                if ui.button(tr("Material Test")).on_hover_text("Generate calibrated Power vs. Speed test matrix for tiles or cutting").clicked() {
-                    self.show_material_test_window = true;
-                }
-
-                if ui.button(tr("Depth Test")).on_hover_text("Calibrate physical 3D relief engraving depth with caliper").clicked() {
-                    self.show_depth_test_window = true;
-                }
-
-                if ui.button(tr("+ Gear")).clicked() {
-                    self.load_sample_gear(180.0, 180.0, 12, 40.0, 50.0);
-                    self.selected_shape_indices = vec![self.doc.shapes.len() - 1];
-                    self.status_msg = "Added gear".to_string();
-                }
-                if ui.button(tr("+ Square")).clicked() {
-                    self.push_undo();
-                    self.doc.add_shape(Shape::Rect {
-                        layer_index: self.selected_layer,
-                        x: 80.0,
-                        y: 80.0,
-                        width: 40.0,
-                        height: 40.0,
-                        corner_radius: 0.0,
-                    });
-                    self.selected_shape_indices = vec![self.doc.shapes.len() - 1];
-                    self.status_msg = "Added square".to_string();
-                }
-                if ui.button(tr("+ Circle")).clicked() {
-                    self.push_undo();
-                    self.doc.add_shape(Shape::Circle {
-                        layer_index: self.selected_layer,
-                        center: Point2D::new(120.0, 120.0),
-                        radius: 25.0,
-                    });
-                    self.selected_shape_indices = vec![self.doc.shapes.len() - 1];
-                    self.status_msg = "Added circle".to_string();
-                }
-                if ui.button(tr("+ Text")).on_hover_text("Create new text with TrueType or Single-Line font (Cmd+T)").clicked() {
-                    if self.text_pos_x == 50.0 && self.text_pos_y == 50.0 {
-                        self.text_pos_x = self.doc.width * 0.25;
-                        self.text_pos_y = self.doc.height * 0.35;
-                    }
-                    self.show_text_dialog = true;
-                }
-
-                ui.separator();
-
-                // Laser Execution Buttons (Start / Pause / Resume / Stop)
-                if !self.device.is_job_running {
-                    let start_btn = egui::Button::new(
-                        egui::RichText::new(tr(" START ")).strong().color(egui::Color32::WHITE),
-                    ).fill(egui::Color32::from_rgb(34, 139, 34));
-                    if ui.add(start_btn).on_hover_text("Start cut job (send G-code to laser)").clicked() {
-                        self.start_job();
-                    }
-                } else {
-                    if self.device.is_job_paused {
-                        let resume_btn = egui::Button::new(
-                            egui::RichText::new(tr(" RESUME ")).strong().color(egui::Color32::WHITE),
-                        ).fill(egui::Color32::from_rgb(0, 140, 255));
-                        if ui.add(resume_btn).on_hover_text("Resume paused job").clicked() {
-                            self.device.resume_job();
-                        }
-                    } else {
-                        let pause_btn = egui::Button::new(
-                            egui::RichText::new(tr(" PAUSE ")).strong().color(egui::Color32::BLACK),
-                        ).fill(egui::Color32::from_rgb(255, 193, 7));
-                        if ui.add(pause_btn).on_hover_text("Pause job temporarily").clicked() {
-                            self.device.pause_job();
-                        }
-                    }
-
-                    let stop_btn = egui::Button::new(
-                        egui::RichText::new(tr(" STOP ")).strong().color(egui::Color32::WHITE),
-                    ).fill(egui::Color32::RED);
-                    if ui.add(stop_btn).on_hover_text("Emergency stop cut job (M5)").clicked() {
-                        self.device.stop_job();
-                    }
-                }
-
-                ui.separator();
-
-                // Move / Jog Window
-                if ui.button(tr("Jog")).on_hover_text("Open laser control and jog window (Cmd+M)").clicked() {
-                    self.show_move_window = !self.show_move_window;
-                }
-
-                // Preview Simulator Window
-                let prev_btn = egui::Button::new(
-                    egui::RichText::new(tr("Preview (Alt+P)")).strong().color(egui::Color32::from_rgb(180, 220, 255)),
-                ).fill(egui::Color32::from_rgb(45, 60, 85));
-                if ui.add(prev_btn).on_hover_text("Open visual toolpath cut preview simulator (Alt+P)").clicked() {
-                    self.show_preview_window = !self.show_preview_window;
-                }
-
-                // Weak light button
-                let is_weak_on = self.device.is_weak_light_on;
-                let valo_btn = egui::Button::new(
-                    egui::RichText::new(if is_weak_on { tr("Beam ON") } else { tr("Weak Beam") })
-                        .strong()
-                        .color(if is_weak_on { egui::Color32::WHITE } else { egui::Color32::from_rgb(200, 230, 255) }),
-                ).fill(if is_weak_on { egui::Color32::from_rgb(255, 69, 0) } else { egui::Color32::from_rgb(40, 70, 110) });
-
-                if ui.add(valo_btn).on_hover_text("Toggle weak alignment beam on/off").clicked() {
-                    self.device.toggle_weak_light();
-                }
-
-                // Frame tests
-                if ui.button(tr("Box Frame")).on_hover_text("Test bounding box frame with weak beam").clicked() {
-                    self.start_box_frame();
-                }
-                if ui.button(tr("Contour")).on_hover_text("Test cut contour with weak beam").clicked() {
-                    self.start_contour_frame();
-                }
-
-                if self.device.settings.enable_limit_switches {
-                    if ui.button(tr("Home")).on_hover_text(tr("Home laser machine to physical switches ($H)")).clicked() {
-                        self.device.home();
-                    }
-                }
-
-                ui.separator();
-                if ui.button(tr("Connection")).on_hover_text(tr("Device connection & serial console")).clicked() {
-                    self.show_connection_window = true;
-                }
-                let c_blue = self.color_blue();
-                let traffic_color = if self.show_traffic_panel {
-                    c_blue
-                } else {
-                    egui::Color32::GRAY
-                };
-                if ui.button(egui::RichText::new(tr("Traffic Log")).strong().color(traffic_color)).on_hover_text(tr("Toggle live Serial / G-code Data Traffic Log panel")).clicked() {
-                    self.show_traffic_panel = !self.show_traffic_panel;
-                }
-                if self.device.settings.enable_camera_support {
-                    if ui.button(tr("Camera")).on_hover_text(format!("Open Camera Feed & Alignment window ({}+K)", cmd)).clicked() {
-                        self.show_camera_window = !self.show_camera_window;
-                    }
-                    let bg_btn_text = if self.camera_calibration.show_on_canvas { tr("Cam BG") } else { tr("Cam BG") };
-                    let bg_btn_color = if self.camera_calibration.show_on_canvas {
-                        c_blue
-                    } else {
-                        egui::Color32::GRAY
-                    };
-                    if ui.button(egui::RichText::new(bg_btn_text).color(bg_btn_color)).on_hover_text(format!("Toggle camera background overlay on the laser bed canvas ({}+Shift+C)", cmd)).clicked() {
-                        self.camera_calibration.show_on_canvas = !self.camera_calibration.show_on_canvas;
-                        let _ = self.camera_calibration.save();
-                    }
-
-                    let is_capturing = self.oneshot_snapshot.is_some();
-                    let snap_btn = egui::Button::new(
-                        egui::RichText::new(if is_capturing { tr("Capturing...") } else { tr("Update Overlay") })
-                            .strong()
-                            .color(if is_capturing { egui::Color32::from_rgb(255, 230, 80) } else { egui::Color32::WHITE })
-                    ).fill(if is_capturing { egui::Color32::from_rgb(180, 100, 20) } else { egui::Color32::from_rgb(33, 115, 185) });
-
-                    if ui.add(snap_btn).on_hover_text(format!("Capture a fresh photo of the bed with your material (Cmd+U / {}+Shift+U)", cmd)).clicked() {
-                        self.trigger_update_overlay();
-                    }
-                    if ui.button(tr("Snap to Tile")).on_hover_text("Auto-detect ceramic tile / workpiece on camera bed and center/fit selection onto it (Right-click to also scale to fit)").clicked() {
-                        self.auto_fit_to_camera_tile(false, 2.0);
-                    }
-                }
-
-                // Laser Machine Profile Dropdown
-                let cur_prof = self.device.settings.current_profile_name.clone();
-                egui::ComboBox::from_id_salt("topbar_laser_profile_combo")
-                    .selected_text(format!("{}: {}", tr("Laser"), cur_prof))
-                    .show_ui(ui, |ui| {
-                        let names: Vec<String> = self.device.settings.profiles.iter().map(|p| p.name.clone()).collect();
-                        for name in names {
-                            let is_sel = name == cur_prof;
-                            if ui.selectable_label(is_sel, &name).clicked() {
-                                self.device.settings.apply_profile(&name);
-                                self.doc.width = self.device.settings.bed_width;
-                                self.doc.height = self.device.settings.bed_height;
-                                let _ = self.device.settings.save();
-                                self.status_msg = format!("Active Laser Profile: {}", name);
-                            }
-                        }
-                        ui.separator();
-                        if ui.button(tr("Manage Laser Profiles...")).clicked() {
-                            self.show_device_profiles_window = true;
-                        }
-                    });
-
-                if ui.button(tr("Settings")).on_hover_text(format!("Device & bed settings ({}+,)", cmd)).clicked() {
-                    self.show_settings_window = true;
-                }
-
-                ui.separator();
-                if ui.button(tr("Fit")).on_hover_text("Fit bed to view").clicked() {
-                    self.zoom = 1.8;
-                    self.pan = egui::Vec2::new(100.0, 80.0);
-                }
-                if ui.button(egui::RichText::new(" + ").strong()).on_hover_text("Zoom in").clicked() {
-                    self.zoom = (self.zoom * 1.25).clamp(0.2, 20.0);
-                }
-                if ui.button(egui::RichText::new(" - ").strong()).on_hover_text("Zoom out").clicked() {
-                    self.zoom = (self.zoom * 0.8).clamp(0.2, 20.0);
-                }
-            });
         });
 
         // -------------------------------------------------------------
@@ -6180,1735 +6248,12 @@ impl eframe::App for LaserBurnApp {
         });
 
         // -------------------------------------------------------------
-        // RIGHT SIDE PANEL: PROPERTIES, TRANSFORM, LAYERS, JOG
+        // FLOATING INSPECTOR PANELS & DATA TRAFFIC LOG
         // -------------------------------------------------------------
-        egui::SidePanel::right("right_panel")
-            .resizable(true)
-            .min_width(340.0)
-            .max_width(450.0)
-            .default_width(380.0)
-            .show(ctx, |ui| {
-                let lang = self.device.settings.language;
-                let tr = |k| crate::i18n::t(k, lang);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                    // -------------------------------------------------
-                    // 1. TRANSFORM & SIZE INSPECTOR
-                    // -------------------------------------------------
-                    ui.horizontal(|ui| {
-                        ui.heading(tr("Transform & Size"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (lbl, other) = match self.length_unit {
-                                LengthUnit::Millimeters => ("mm", LengthUnit::Inches),
-                                LengthUnit::Inches => ("in", LengthUnit::Millimeters),
-                            };
-                            if ui.small_button(format!("📏 {}", lbl)).on_hover_text(format!("Click to toggle unit between mm and inches (currently {})", self.length_unit.label())).clicked() {
-                                self.length_unit = other;
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    if let Some(bounds) = self.selection_bounds() {
-                        let is_inches = self.length_unit == LengthUnit::Inches;
-                        let count = self.selected_shape_indices.len();
-                        let any_locked = self.selected_shape_indices.iter().any(|&idx| self.is_shape_locked(idx));
-                        ui.horizontal(|ui| {
-                            let label = if count == 1 {
-                                let idx = self.selected_shape_indices[0];
-                                let is_locked = self.is_shape_locked(idx);
-                                let locked_str = if is_locked { format!(" [{}]", tr("Locked")) } else { "".to_string() };
-                                format!("{} #{}{} {}", tr("Shape"), idx + 1, locked_str, tr("Selected"))
-                            } else {
-                                let locked_str = if any_locked { format!(" [{}]", tr("Locked")) } else { "".to_string() };
-                                format!("{} {}{}", count, tr("Shapes Selected"), locked_str)
-                            };
-                            ui.label(egui::RichText::new(label).strong().color(egui::Color32::from_rgb(255, 140, 0)));
-                            if ui.button(tr("Deselect")).clicked() {
-                                self.selected_shape_indices.clear();
-                            }
-                        });
-
-                        // Position controls (supports both mm and inches)
-                        let mut cur_x_disp = self.length_unit.to_display(bounds.min_x);
-                        let mut cur_y_disp = self.length_unit.to_display(bounds.min_y);
-                        let step_pos = if is_inches { 0.05 } else { 1.0 };
-                        let suf = self.length_unit.suffix();
-
-                        ui.horizontal(|ui| {
-                            ui.label(if is_inches { tr("X (in):") } else { tr("X (mm):") });
-                            if ui.add(egui::DragValue::new(&mut cur_x_disp).speed(step_pos).range(-200.0..=5000.0).suffix(suf)).changed() {
-                                let new_x = self.length_unit.from_display(cur_x_disp);
-                                let dx = new_x - bounds.min_x;
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.is_shape_locked(idx) {
-                                        self.doc.shapes[idx].translate(dx, 0.0);
-                                    }
-                                }
-                                self.doc_version = self.doc_version.wrapping_add(1);
-                            }
-                            ui.label(if is_inches { tr("Y (in):") } else { tr("Y (mm):") });
-                            if ui.add(egui::DragValue::new(&mut cur_y_disp).speed(step_pos).range(-200.0..=5000.0).suffix(suf)).changed() {
-                                let new_y = self.length_unit.from_display(cur_y_disp);
-                                let dy = new_y - bounds.min_y;
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.is_shape_locked(idx) {
-                                        self.doc.shapes[idx].translate(0.0, dy);
-                                    }
-                                }
-                                self.doc_version = self.doc_version.wrapping_add(1);
-                            }
-                        });
-
-                        // Size controls (supports both mm and inches)
-                        let mut cur_w_disp = self.length_unit.to_display(bounds.width());
-                        let mut cur_h_disp = self.length_unit.to_display(bounds.height());
-                        let step_sz = if is_inches { 0.025 } else { 0.5 };
-
-                        ui.horizontal(|ui| {
-                            ui.label(if is_inches { tr("Width (in):") } else { tr("Width (mm):") });
-                            if ui.add(egui::DragValue::new(&mut cur_w_disp).speed(step_sz).range(0.01..=5000.0).suffix(suf)).changed() {
-                                let new_w = self.length_unit.from_display(cur_w_disp);
-                                let new_h = if self.lock_aspect_ratio && bounds.width() > 1e-4 {
-                                    new_w * (bounds.height() / bounds.width())
-                                } else {
-                                    bounds.height()
-                                };
-                                let sx = new_w / bounds.width().max(1e-4);
-                                let sy = new_h / bounds.height().max(1e-4);
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.is_shape_locked(idx) {
-                                        self.doc.shapes[idx].scale(Point2D::new(bounds.min_x, bounds.min_y), sx, sy);
-                                    }
-                                }
-                                self.doc_version = self.doc_version.wrapping_add(1);
-                            }
-
-                            ui.label(if is_inches { tr("Height (in):") } else { tr("Height (mm):") });
-                            if ui.add(egui::DragValue::new(&mut cur_h_disp).speed(step_sz).range(0.01..=5000.0).suffix(suf)).changed() {
-                                let new_h = self.length_unit.from_display(cur_h_disp);
-                                let new_w = if self.lock_aspect_ratio && bounds.height() > 1e-4 {
-                                    new_h * (bounds.width() / bounds.height())
-                                } else {
-                                    bounds.width()
-                                };
-                                let sx = new_w / bounds.width().max(1e-4);
-                                let sy = new_h / bounds.height().max(1e-4);
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.is_shape_locked(idx) {
-                                        self.doc.shapes[idx].scale(Point2D::new(bounds.min_x, bounds.min_y), sx, sy);
-                                    }
-                                }
-                                self.doc_version = self.doc_version.wrapping_add(1);
-                            }
-                        });
-
-                        ui.checkbox(&mut self.lock_aspect_ratio, tr("Lock Aspect Ratio"));
-
-                        // Align & Distribute Quick Toolbar
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("Align:"));
-                            if ui.button(tr("Bed (P)")).on_hover_text(tr("Center to Bed (P)")).clicked() {
-                                self.align_selection(AlignMode::CenterToBed);
-                            }
-                            if ui.button("⬅").on_hover_text(tr("Align Left")).clicked() {
-                                self.align_selection(AlignMode::Left);
-                            }
-                            if ui.button("⬌").on_hover_text(tr("Align Center Horizontal")).clicked() {
-                                self.align_selection(AlignMode::CenterH);
-                            }
-                            if ui.button("➡").on_hover_text(tr("Align Right")).clicked() {
-                                self.align_selection(AlignMode::Right);
-                            }
-                            if ui.button("⬆").on_hover_text(tr("Align Top")).clicked() {
-                                self.align_selection(AlignMode::Top);
-                            }
-                            if ui.button("⬍").on_hover_text(tr("Align Center Vertical")).clicked() {
-                                self.align_selection(AlignMode::CenterV);
-                            }
-                            if ui.button("⬇").on_hover_text(tr("Align Bottom")).clicked() {
-                                self.align_selection(AlignMode::Bottom);
-                            }
-                            if ui.button("⇥⇤").on_hover_text(tr("Distribute Horizontally")).clicked() {
-                                self.distribute_selection(DistributeMode::Horizontal);
-                            }
-                            if ui.button("⤒⤓").on_hover_text(tr("Distribute Vertically")).clicked() {
-                                self.distribute_selection(DistributeMode::Vertical);
-                            }
-                            if ui.button(tr("⚡ Nest")).on_hover_text(tr("Auto-Nest (Material Packing)")).clicked() {
-                                self.show_nesting_window = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-
-                        // Nudge Buttons (also mention keyboard arrow keys!)
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Nudge (5mm):"));
-                            if ui.button("X-").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].translate(-5.0, 0.0);
-                                    }
-                                }
-                            }
-                            if ui.button("X+").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].translate(5.0, 0.0);
-                                    }
-                                }
-                            }
-                            if ui.button("Y-").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].translate(0.0, -5.0);
-                                    }
-                                }
-                            }
-                            if ui.button("Y+").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].translate(0.0, 5.0);
-                                    }
-                                }
-                            }
-                        });
-
-                        ui.label(egui::RichText::new(tr("Tip: You can nudge directly with arrow keys (Shift = 10mm, Alt = 0.1mm)")).italics().size(11.0).color(egui::Color32::from_rgb(100, 160, 255)));
-
-                        // Quick Scaling and Rotation
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Scale:"));
-                            let c = bounds.center();
-                            if ui.button("+10%").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].scale(c, 1.10, 1.10);
-                                    }
-                                }
-                            }
-                            if ui.button("-10%").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].scale(c, 0.90, 0.90);
-                                    }
-                                }
-                            }
-                            if ui.button("2x").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].scale(c, 2.0, 2.0);
-                                    }
-                                }
-                            }
-                            if ui.button("0.5x").clicked() {
-                                for &idx in &self.selected_shape_indices {
-                                    if idx < self.doc.shapes.len() && !self.doc.shapes[idx].is_locked() {
-                                        self.doc.shapes[idx].scale(c, 0.5, 0.5);
-                                    }
-                                }
-                            }
-                        });
-
-                        // Rotation controls (1°, 5°, 15°, 45°, 90°, custom step)
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Rotate (fine):"));
-                            if ui.button("-1°").on_hover_text("Rotate -1° counter-clockwise (Keys: Q, Comma ,, or Option+8)").clicked() {
-                                self.rotate_selected(-1.0);
-                            }
-                            if ui.button("+1°").on_hover_text("Rotate +1° clockwise (Keys: E, Period ., or Option+9)").clicked() {
-                                self.rotate_selected(1.0);
-                            }
-                            if ui.button("-5°").on_hover_text("Rotate -5° counter-clockwise (Shift+Q, Shift+Comma)").clicked() {
-                                self.rotate_selected(-5.0);
-                            }
-                            if ui.button("+5°").on_hover_text("Rotate +5° clockwise (Shift+E, Shift+Period)").clicked() {
-                                self.rotate_selected(5.0);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Rotate (coarse):"));
-                            if ui.button("-15°").on_hover_text("Rotate -15° counter-clockwise").clicked() {
-                                self.rotate_selected(-15.0);
-                            }
-                            if ui.button("+15°").on_hover_text("Rotate +15° clockwise").clicked() {
-                                self.rotate_selected(15.0);
-                            }
-                            if ui.button("-45°").on_hover_text("Rotate -45° counter-clockwise").clicked() {
-                                self.rotate_selected(-45.0);
-                            }
-                            if ui.button("+45°").on_hover_text("Rotate +45° clockwise").clicked() {
-                                self.rotate_selected(45.0);
-                            }
-                            if ui.button("-90°").on_hover_text("Rotate -90° counter-clockwise").clicked() {
-                                self.rotate_selected(-90.0);
-                            }
-                            if ui.button("+90°").on_hover_text("Rotate +90° clockwise").clicked() {
-                                self.rotate_selected(90.0);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Angle Step:"));
-                            ui.add(
-                                egui::DragValue::new(&mut self.custom_rot_angle)
-                                    .speed(0.1)
-                                    .range(0.01..=360.0)
-                                    .suffix("°")
-                            );
-                            if ui.button("- Step").on_hover_text("Rotate counter-clockwise by step angle").clicked() {
-                                self.rotate_selected(-self.custom_rot_angle);
-                            }
-                            if ui.button("+ Step").on_hover_text("Rotate clockwise by step angle").clicked() {
-                                self.rotate_selected(self.custom_rot_angle);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Flip:"));
-                            if ui.button(tr("Flip H")).on_hover_text("Flip selected shapes horizontally").clicked() {
-                                self.flip_selected_h();
-                            }
-                            if ui.button(tr("Flip V")).on_hover_text("Flip selected shapes vertically").clicked() {
-                                self.flip_selected_v();
-                            }
-                        });
-
-                        // Layer Assignment (single or multi-selection)
-                        if count >= 1 {
-                            let first_idx = self.selected_shape_indices[0];
-                            let cur_layer = self.doc.shapes[first_idx].layer_index();
-                            ui.horizontal(|ui| {
-                                ui.label(tr("Layer:"));
-                                let cur_label = self.doc.layers.get(&cur_layer).map(|l| l.display_label()).unwrap_or_else(|| format!("[L{:02}]", cur_layer));
-                                let mut new_target_layer = None;
-                                egui::ComboBox::from_id_salt("shape_layer_combo")
-                                    .selected_text(cur_label)
-                                    .show_ui(ui, |ui| {
-                                        for (&layer_idx, layer) in &self.doc.layers {
-                                            if ui.selectable_label(cur_layer == layer_idx, layer.display_label()).clicked() {
-                                                new_target_layer = Some(layer_idx);
-                                            }
-                                        }
-                                    });
-                                if let Some(layer_idx) = new_target_layer {
-                                    self.push_undo();
-                                    for &s_idx in &self.selected_shape_indices {
-                                        if s_idx < self.doc.shapes.len() {
-                                            self.doc.shapes[s_idx].set_layer_index(layer_idx);
-                                        }
-                                    }
-                                    self.selected_layer = layer_idx;
-                                    self.image_textures.clear();
-                                }
-                            });
-
-                            // Image Preprocessing Adjustments (Brightness, Contrast, Gamma, Sharpen)
-                            let mut open_trace = false;
-                            if first_idx < self.doc.shapes.len() {
-                                if let Shape::Image {
-                                    ref mut brightness,
-                                    ref mut contrast,
-                                    ref mut gamma,
-                                    ref mut sharpen,
-                                    ..
-                                } = self.doc.shapes[first_idx]
-                                {
-                                    ui.add_space(6.0);
-                                    ui.group(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(tr("Image Adjustments (Preprocess)")).strong().color(egui::Color32::from_rgb(100, 210, 255)));
-                                            if ui.small_button(tr("Reset")).on_hover_text("Reset Brightness, Contrast, Gamma, and Sharpen to neutral").clicked() {
-                                                *brightness = 0.0;
-                                                *contrast = 0.0;
-                                                *gamma = 1.0;
-                                                *sharpen = 0.0;
-                                                self.image_textures.remove(&first_idx);
-                                                self.doc_version = self.doc_version.wrapping_add(1);
-                                            }
-                                        });
-
-                                        let mut img_changed = false;
-                                        egui::Grid::new("image_preprocess_grid")
-                                            .num_columns(2)
-                                            .spacing([8.0, 4.0])
-                                            .show(ui, |ui| {
-                                                ui.label(tr("Brightness:"));
-                                                if ui.add(egui::Slider::new(brightness, -100.0..=100.0).suffix("%")).changed() {
-                                                    img_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label(tr("Contrast:"));
-                                                if ui.add(egui::Slider::new(contrast, -100.0..=100.0).suffix("%")).changed() {
-                                                    img_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label(tr("Gamma:"));
-                                                if ui.add(egui::Slider::new(gamma, 0.20..=3.00)).changed() {
-                                                    img_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label(tr("Sharpen:"));
-                                                if ui.add(egui::Slider::new(sharpen, 0.0..=100.0).suffix("%")).changed() {
-                                                    img_changed = true;
-                                                }
-                                                ui.end_row();
-                                            });
-
-                                        ui.add_space(4.0);
-                                        let trace_btn = egui::Button::new(
-                                            egui::RichText::new(tr(" Trace Image to Vectors... ")).strong().color(egui::Color32::WHITE),
-                                        ).fill(egui::Color32::from_rgb(0, 140, 255));
-                                        if ui.add(trace_btn).on_hover_text("Vectorize this bitmap graphic into cutting or engraving paths").clicked() {
-                                            open_trace = true;
-                                        }
-
-                                        if img_changed {
-                                            self.image_textures.remove(&first_idx);
-                                            self.doc_version = self.doc_version.wrapping_add(1);
-                                        }
-                                    });
-                                }
-                            }
-                            if open_trace {
-                                self.open_trace_dialog();
-                            }
-                        }
-                    } else {
-                        ui.label(egui::RichText::new(tr("No shape selected.")).italics().color(egui::Color32::GRAY));
-                        ui.label(tr("Click directly INSIDE any shape or click on the Objects List below."));
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-
-                    // -------------------------------------------------
-                    // 2. OBJECTS / SHAPES LIST (100% Reliable selection!)
-                    // -------------------------------------------------
-                    ui.heading(tr("Objects List"));
-                    egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
-                        for (idx, shape) in self.doc.shapes.iter().enumerate() {
-                            let is_sel = self.selected_shape_indices.contains(&idx);
-                            let b = shape.bounds();
-                            let lock_str = if shape.is_locked() { format!(" [{}]", tr("Locked")) } else { "".to_string() };
-                            let layer_tag = if shape.layer_index() >= 30 {
-                                format!("[T{:02}]", shape.layer_index() - 29)
-                            } else {
-                                format!("[L{:02}]", shape.layer_index())
-                            };
-                            let desc = match shape {
-                                Shape::Group { shapes, .. } => format!("#{}: {} ({} {}) {}{}", idx + 1, tr("Group (Shape)"), shapes.len(), tr("shapes"), layer_tag, lock_str),
-                                Shape::Path { .. } => format!("#{}: {} ({:.1}x{:.1}mm) {}{}", idx + 1, tr("Path"), b.width(), b.height(), layer_tag, lock_str),
-                                Shape::Rect { .. } => format!("#{}: {} ({:.1}x{:.1}mm) {}{}", idx + 1, tr("Rect"), b.width(), b.height(), layer_tag, lock_str),
-                                Shape::Circle { radius, .. } => format!("#{}: {} (D={:.1}mm) {}{}", idx + 1, tr("Circle"), radius * 2.0, layer_tag, lock_str),
-                                Shape::Image { .. } => format!("#{}: {} ({:.1}x{:.1}mm) {}{}", idx + 1, tr("Image"), b.width(), b.height(), layer_tag, lock_str),
-                            };
-
-                            let shift_held = ui.input(|i| i.modifiers.shift);
-                            if ui.selectable_label(is_sel, desc).clicked() {
-                                if shift_held {
-                                    if is_sel {
-                                        self.selected_shape_indices.retain(|&i| i != idx);
-                                    } else {
-                                        self.selected_shape_indices.push(idx);
-                                    }
-                                } else {
-                                    self.selected_shape_indices = vec![idx];
-                                }
-                                if idx < self.doc.shapes.len() {
-                                    self.selected_layer = self.doc.shapes[idx].layer_index();
-                                }
-                                self.status_msg = format!("Selected shape #{}", idx + 1);
-                            }
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.separator();
-
-                    // -------------------------------------------------
-                    // 3. CUT & LAYER SETTINGS
-                    // -------------------------------------------------
-                    let mut layer_to_remove: Option<usize> = None;
-                    let can_remove_layer = self.doc.layers.len() > 1;
-
-                    ui.heading(tr("Cut & Layer Settings"));
-                    ui.add_space(3.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(tr("+ Layer")).on_hover_text("Add a new color/cut layer").clicked() {
-                            for idx in 0..30 {
-                                if !self.doc.layers.contains_key(&idx) {
-                                    self.doc.get_or_create_layer(idx);
-                                    self.selected_layer = idx;
-                                    break;
-                                }
-                            }
-                        }
-                        if ui.button(tr("+ Tool")).on_hover_text("Add a guide/tool layer (T01, T02...)").clicked() {
-                            for idx in 30..33 {
-                                if !self.doc.layers.contains_key(&idx) {
-                                    self.doc.get_or_create_layer(idx);
-                                    self.selected_layer = idx;
-                                    break;
-                                }
-                            }
-                        }
-                        if ui.add_enabled(can_remove_layer, egui::Button::new(tr("- Remove"))).on_hover_text("Remove currently selected layer").clicked() {
-                            layer_to_remove = Some(self.selected_layer);
-                        }
-                        if ui.button(tr("Save Palette")).on_hover_text("Save current layers & materials as startup default (~/.config/laser_burn/default_layers.json)").clicked() {
-                            if let Err(e) = Document::save_default_layers(&self.doc.layers) {
-                                self.status_msg = format!("Error saving default layers: {}", e);
-                            } else {
-                                self.status_msg = "Layer & material palette saved as startup default!".to_string();
-                            }
-                        }
-                        if ui.button(tr("Library")).on_hover_text("Open Material Library presets to apply to this layer or save new presets").clicked() {
-                            self.show_material_library = true;
-                        }
-                    });
-                    egui::ScrollArea::vertical().max_height(140.0).id_salt("layers_list_scroll").show(ui, |ui| {
-                        for (idx, layer) in &mut self.doc.layers {
-                            let is_selected = *idx == self.selected_layer;
-                            let is_tool = layer.is_tool();
-                            let text = layer.display_label();
-
-                            let color = egui::Color32::from_rgb(
-                                u8::from_str_radix(&layer.color_hex[1..3], 16).unwrap_or(0),
-                                u8::from_str_radix(&layer.color_hex[3..5], 16).unwrap_or(0),
-                                u8::from_str_radix(&layer.color_hex[5..7], 16).unwrap_or(0),
-                            );
-
-                            ui.horizontal(|ui| {
-                                let (rect, _response) = ui.allocate_exact_size(egui::Vec2::new(14.0, 14.0), egui::Sense::hover());
-                                ui.painter().rect_filled(rect, 2.0, color);
-
-                                if ui.selectable_label(is_selected, text).clicked() {
-                                    self.selected_layer = *idx;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if can_remove_layer {
-                                        if ui.small_button("✖").on_hover_text("Remove this layer").clicked() {
-                                            layer_to_remove = Some(*idx);
-                                        }
-                                    }
-                                    let lock_icon = if layer.locked { "🔒" } else { "🔓" };
-                                    if ui.small_button(lock_icon)
-                                        .on_hover_text(if layer.locked { "Layer is locked (shapes cannot be moved or edited). Click to unlock" } else { "Click to lock layer against accidental mouse moves" })
-                                        .clicked()
-                                    {
-                                        layer.locked = !layer.locked;
-                                    }
-                                    if is_tool {
-                                        ui.label(egui::RichText::new(tr("No Output")).color(egui::Color32::from_rgb(255, 140, 0)).small())
-                                            .on_hover_text("Tool layer: used for visual guides/alignment, laser will never cut");
-                                    } else {
-                                        ui.label(format!("{:.0}mm/s | {:.0}%", layer.cut_setting.speed, layer.cut_setting.power_max));
-                                        ui.checkbox(&mut layer.output, "").on_hover_text("Toggle laser output on/off for this layer");
-                                    }
-                                });
-                            });
-                        }
-                    });
-                    if let Some(rem_idx) = layer_to_remove {
-                        if self.doc.layers.len() > 1 && self.doc.layers.remove(&rem_idx).is_some() {
-                            let fallback_layer = *self.doc.layers.keys().next().unwrap_or(&0);
-                            for shape in &mut self.doc.shapes {
-                                if shape.layer_index() == rem_idx {
-                                    shape.set_layer_index(fallback_layer);
-                                }
-                            }
-                            if self.selected_layer == rem_idx || !self.doc.layers.contains_key(&self.selected_layer) {
-                                self.selected_layer = fallback_layer;
-                            }
-                            self.image_textures.clear();
-                            self.doc_version = self.doc_version.wrapping_add(1);
-                            self.status_msg = format!("Removed layer L{:02}", rem_idx);
-                        }
-                    }
-
-                    // Controls for currently selected layer
-                    let mut invalidate_img_preview = false;
-                    let mut open_mat_lib = false;
-                    let mut open_save_mat_dialog = false;
-                    if let Some(layer) = self.doc.layers.get_mut(&self.selected_layer) {
-                        ui.group(|ui| {
-                            if layer.is_tool() {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(tr("Name:")).strong());
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut layer.name)
-                                            .desired_width(140.0)
-                                            .hint_text("Tool Layer name"),
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new("TOOL LAYER (Guide / Reference only)").color(egui::Color32::from_rgb(255, 140, 0)).strong());
-                                ui.label(egui::RichText::new("Shapes on this layer are used as visual alignment frames, jigs, material outlines, and notes. The laser will never cut or burn this layer.").small());
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(tr("Name:")).strong());
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut layer.name)
-                                            .desired_width(140.0)
-                                            .hint_text("e.g. Vaneri, Pahvi"),
-                                    ).on_hover_text("Custom name for this layer (e.g. Vaneri, Pahvi, Leikkaus, Kaiverrus)");
-                                    ui.checkbox(&mut layer.output, tr("Output")).on_hover_text("When unchecked, shapes on this layer will not be cut by the laser");
-                                });
-
-                                ui.add_space(2.0);
-
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_label(tr("Mode"))
-                                        .selected_text(match layer.cut_setting.mode {
-                                            CutMode::Line => tr("Line (Cut/Score)"),
-                                            CutMode::Fill => tr("Fill (Engrave)"),
-                                            CutMode::OffsetFill => tr("Offset Fill"),
-                                            CutMode::Image => tr("Image (Dither)"),
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut layer.cut_setting.mode, CutMode::Line, tr("Line (Cut/Score)"));
-                                            ui.selectable_value(&mut layer.cut_setting.mode, CutMode::Fill, tr("Fill (Engrave)"));
-                                            ui.selectable_value(&mut layer.cut_setting.mode, CutMode::OffsetFill, tr("Offset Fill"));
-                                            ui.selectable_value(&mut layer.cut_setting.mode, CutMode::Image, tr("Image (Dither)"));
-                                        });
-                                    ui.checkbox(&mut layer.cut_setting.air_assist, tr("Air Assist"));
-                                });
-
-                            ui.add_space(4.0);
-
-                            egui::Grid::new("layer_cut_settings_grid")
-                                .num_columns(3)
-                                .spacing([6.0, 6.0])
-                                .show(ui, |ui| {
-                                    // 1. Speed (Numeric input + Slider)
-                                    ui.label(tr("Speed:"));
-                                    ui.add(
-                                        egui::DragValue::new(&mut layer.cut_setting.speed)
-                                            .speed(1.0)
-                                            .range(1.0..=2000.0)
-                                            .suffix(" mm/s"),
-                                    ).on_hover_text("Click to type speed directly or drag");
-                                    ui.add(
-                                        egui::Slider::new(&mut layer.cut_setting.speed, 1.0..=600.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
-                                    );
-                                    ui.end_row();
-
-                                    // 2. Power (Max Power / Single Power)
-                                    let is_grayscale_power = layer.cut_setting.mode == CutMode::Image
-                                        && layer.cut_setting.dither_mode == DitherMode::GrayscalePower;
-
-                                    let power_label = if is_grayscale_power { tr("Max Power:") } else { tr("Power:") };
-                                    ui.label(power_label);
-                                    if ui.add(
-                                        egui::DragValue::new(&mut layer.cut_setting.power_max)
-                                            .speed(0.5)
-                                            .range(0.0..=100.0)
-                                            .suffix(" %"),
-                                    ).on_hover_text("Max laser power (e.g. for pure black or deep layer burn)").changed() {
-                                        invalidate_img_preview = true;
-                                    }
-                                    if ui.add(
-                                        egui::Slider::new(&mut layer.cut_setting.power_max, 0.0..=100.0)
-                                            .show_value(false),
-                                    ).changed() {
-                                        invalidate_img_preview = true;
-                                    }
-                                    ui.end_row();
-
-                                    // Min Power (Only shown for GrayscalePower)
-                                    if is_grayscale_power {
-                                        ui.label(tr("Min Power:"));
-                                        if ui.add(
-                                            egui::DragValue::new(&mut layer.cut_setting.power_min)
-                                                .speed(0.5)
-                                                .range(0.0..=100.0)
-                                                .suffix(" %"),
-                                        ).on_hover_text("Min laser power for light tones / top paint layer").changed() {
-                                            invalidate_img_preview = true;
-                                        }
-                                        if ui.add(
-                                            egui::Slider::new(&mut layer.cut_setting.power_min, 0.0..=100.0)
-                                                .show_value(false),
-                                        ).changed() {
-                                            invalidate_img_preview = true;
-                                        }
-                                        ui.end_row();
-                                    }
-
-                                    // 3. Passes (Numeric input + Slider)
-                                    ui.label(tr("Passes:"));
-                                    ui.add(
-                                        egui::DragValue::new(&mut layer.cut_setting.num_passes)
-                                            .speed(1)
-                                            .range(1..=100),
-                                    ).on_hover_text("Click to type passes count directly or drag");
-                                    ui.add(
-                                        egui::Slider::new(&mut layer.cut_setting.num_passes, 1..=20)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
-                                    );
-                                    ui.end_row();
-
-                                    // 4. Kerf (Full width + calculated offset)
-                                    ui.label(tr("Kerf (Width):"));
-                                    ui.add(
-                                        egui::DragValue::new(&mut layer.cut_setting.kerf)
-                                            .speed(0.005)
-                                            .max_decimals(3)
-                                            .range(0.0..=2.0)
-                                            .suffix(" mm"),
-                                    ).on_hover_text("Full beam width: outer shapes expand and inner holes shrink by half this value (kerf/2). Enter 0.0 to use global default.");
-                                    let eff = if layer.cut_setting.kerf > 0.0 {
-                                        layer.cut_setting.kerf
-                                    } else {
-                                        self.device.settings.default_kerf
-                                    };
-                                    ui.label(egui::RichText::new(format!("±{:.3} mm", eff * 0.5)).small().weak())
-                                        .on_hover_text("Actual contour offset distance (half of beam width)");
-                                    ui.end_row();
-
-                                    // Tabs & Bridges (Visible when Mode is Line)
-                                    if layer.cut_setting.mode == CutMode::Line {
-                                        ui.label(tr("Tabs / Bridges:"));
-                                        ui.checkbox(&mut layer.cut_setting.tabs_enabled, "");
-                                        ui.label(egui::RichText::new(tr("Enable tabs / bridges to keep cut parts attached")).small().weak());
-                                        ui.end_row();
-
-                                        if layer.cut_setting.tabs_enabled {
-                                            ui.label(tr("Tab Count:"));
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.tab_count)
-                                                    .speed(1)
-                                                    .range(1..=32),
-                                            ).on_hover_text("Number of micro-tabs/bridges per closed cut contour");
-                                            ui.label(egui::RichText::new("tabs / contour").small().weak());
-                                            ui.end_row();
-
-                                            ui.label(tr("Tab Width:"));
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.tab_width)
-                                                    .speed(0.1)
-                                                    .range(0.1..=10.0)
-                                                    .suffix(" mm"),
-                                            ).on_hover_text("Width of unburned holding gap (e.g. 0.5 mm)");
-                                            ui.label(egui::RichText::new("bridge gap width").small().weak());
-                                            ui.end_row();
-                                        }
-                                    }
-
-                                    // 5. Dither Algorithm (Visible when Mode is Image)
-                                    if layer.cut_setting.mode == CutMode::Image {
-                                        ui.label(tr("Dither:"));
-                                        egui::ComboBox::from_id_salt("layer_dither_algo_dropdown")
-                                            .selected_text(match layer.cut_setting.dither_mode {
-                                                DitherMode::Atkinson => "Atkinson (Best Detail)",
-                                                DitherMode::FloydSteinberg => "Floyd-Steinberg",
-                                                DitherMode::Jarvis => "Jarvis-Judice-Ninke",
-                                                DitherMode::Stucki => "Stucki",
-                                                DitherMode::Halftone => "Halftone (Dots)",
-                                                DitherMode::OrderedBayer => "Ordered (Bayer 8x8)",
-                                                DitherMode::Threshold => "Threshold (B&W)",
-                                                DitherMode::GrayscalePower => "Grayscale Power (Analog / Ceramics)",
-                                                DitherMode::Sliced3D => "3D Sliced Relief (Korkokuva)",
-                                            })
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::Atkinson, "Atkinson (Best Detail for Wood/Slate)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::FloydSteinberg, "Floyd-Steinberg (Classic Smooth)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::Jarvis, "Jarvis-Judice-Ninke (Clean Sharp)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::Stucki, "Stucki (High Contrast)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::Halftone, "Halftone (Engraving Screen Dots)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::OrderedBayer, "Ordered (Bayer 8x8 Matrix)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::Threshold, "Threshold (Pure Black & White)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::GrayscalePower, "Grayscale Power (Variable Laser Power / Ceramics)");
-                                                ui.selectable_value(&mut layer.cut_setting.dither_mode, DitherMode::Sliced3D, "3D Sliced Relief (Multi-Layer Depth / Wood Carving)");
-                                            });
-                                        ui.label(egui::RichText::new("Photo engraving algorithm").small().weak());
-                                        ui.end_row();
-
-                                        if layer.cut_setting.dither_mode == DitherMode::Sliced3D {
-                                            ui.label(tr("Thickness:"));
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.relief_material_thickness)
-                                                    .speed(0.1)
-                                                    .range(0.5..=50.0)
-                                                    .suffix(" mm"),
-                                            ).on_hover_text("Materiaalin kokonaispaksuus (esim. 3.0 mm vaneri)");
-                                            ui.label(egui::RichText::new("Vaneri / Puun paksuus").small().weak());
-                                            ui.end_row();
-
-                                            ui.label(tr("Target Depth:"));
-                                            let max_allowed = (layer.cut_setting.relief_material_thickness * 0.85).max(0.2);
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.relief_depth_mm)
-                                                    .speed(0.05)
-                                                    .range(0.1..=max_allowed)
-                                                    .suffix(" mm"),
-                                            ).on_hover_text("Kaiverruksen maksimisyvyys (suositus: enintään 70-80% paksuudesta läpipalamisen estämiseksi)");
-                                            let safety_warning = if layer.cut_setting.relief_depth_mm > layer.cut_setting.relief_material_thickness * 0.75 {
-                                                egui::RichText::new("⚠️ Lähellä läpipalamista!").color(egui::Color32::from_rgb(255, 180, 0)).small()
-                                            } else {
-                                                egui::RichText::new("Turvallinen syvyys").small().weak()
-                                            };
-                                            ui.label(safety_warning);
-                                            ui.end_row();
-
-                                            ui.label(tr("Slices:"));
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.relief_slices)
-                                                    .speed(1.0)
-                                                    .range(2..=128)
-                                                    .suffix(" krs"),
-                                            ).on_hover_text("Monessako syvyysviipaleessa 3D-korkokuva kaiverretaan (esim. 16-32 kerrosta)");
-                                            let depth_per_slice = layer.cut_setting.relief_depth_mm / layer.cut_setting.relief_slices.max(1) as f64;
-                                            ui.label(egui::RichText::new(format!("~{:.3} mm/krs", depth_per_slice)).small().weak());
-                                            ui.end_row();
-
-                                            ui.label(tr("Cross-Pass:"));
-                                            ui.checkbox(&mut layer.cut_setting.relief_alternate_angle, "Alternate (0° / 90°)")
-                                                .on_hover_text("Kääntää polttosuuntaa 90 astetta jokaisella kerroksella raitojen ja uurteiden poistamiseksi");
-                                            ui.label(egui::RichText::new("Tasainen pinta ilman raitoja").small().weak());
-                                            ui.end_row();
-
-                                            ui.label(tr("Retract (Z):"));
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.relief_clearance_z)
-                                                    .speed(0.1)
-                                                    .range(0.5..=20.0)
-                                                    .suffix(" mm"),
-                                            ).on_hover_text("Turvakorkeus siirtymissä laserpään ja ilmasuuttimen törmäyksen estämiseksi");
-                                            ui.label(egui::RichText::new("Törmäyssuojakorkeus").small().weak());
-                                            ui.end_row();
-                                        }
-
-                                        if layer.cut_setting.dither_mode == DitherMode::GrayscalePower {
-                                            ui.label(tr("Invert:"));
-                                            if ui.checkbox(&mut layer.cut_setting.invert_image, "Negative / Invert")
-                                                .on_hover_text("Invert light/dark mapping (e.g. for ceramics where laser removes dark coat to reveal light coat)")
-                                                .changed()
-                                            {
-                                                invalidate_img_preview = true;
-                                            }
-                                            ui.label(egui::RichText::new("For layered tiles / glass").small().weak());
-                                            ui.end_row();
-
-                                            ui.label(tr("Overscan:"));
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.overscan)
-                                                    .speed(0.1)
-                                                    .range(0.0..=20.0)
-                                                    .suffix(" mm"),
-                                            ).on_hover_text("Acceleration & deceleration margin outside image to eliminate edge-burning on tiles");
-                                            ui.label(egui::RichText::new("Prevents burnt tile edges").small().weak());
-                                            ui.end_row();
-                                        }
-                                    }
-
-                                    // 6. Line Interval / Resolution (Visible for Image & Fill modes)
-                                    if layer.cut_setting.mode == CutMode::Image || layer.cut_setting.mode == CutMode::Fill {
-                                        ui.label(tr("Interval:"));
-                                        ui.add(
-                                            egui::DragValue::new(&mut layer.cut_setting.line_interval)
-                                                .speed(0.005)
-                                                .range(0.02..=1.0)
-                                                .max_decimals(3)
-                                                .suffix(" mm"),
-                                        ).on_hover_text("Line interval / pitch between raster strokes (0.08mm = ~318 DPI)");
-                                        let dpi = if layer.cut_setting.line_interval > 0.001 {
-                                            (25.4 / layer.cut_setting.line_interval).round() as i32
-                                        } else {
-                                            318
-                                        };
-                                        ui.label(egui::RichText::new(format!("~{} DPI", dpi)).small().weak());
-                                        ui.end_row();
-                                    }
-
-                                    // 7. Hatch Scan Angle & Cross-hatch (Visible for Fill modes)
-                                    if layer.cut_setting.mode == CutMode::Fill || layer.cut_setting.mode == CutMode::OffsetFill {
-                                        ui.label(tr("Scan Angle:"));
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut layer.cut_setting.scan_angle)
-                                                    .speed(1.0)
-                                                    .range(-180.0..=180.0)
-                                                    .suffix("°"),
-                                            );
-                                            if ui.selectable_label((layer.cut_setting.scan_angle - 0.0).abs() < 0.1, "0°").clicked() {
-                                                layer.cut_setting.scan_angle = 0.0;
-                                            }
-                                            if ui.selectable_label((layer.cut_setting.scan_angle - 90.0).abs() < 0.1, "90°").clicked() {
-                                                layer.cut_setting.scan_angle = 90.0;
-                                            }
-                                            if ui.selectable_label((layer.cut_setting.scan_angle - 45.0).abs() < 0.1, "45°").clicked() {
-                                                layer.cut_setting.scan_angle = 45.0;
-                                            }
-                                        });
-                                        let angle_desc = if (layer.cut_setting.scan_angle - 0.0).abs() < 0.1 {
-                                            "Vaaka"
-                                        } else if (layer.cut_setting.scan_angle - 90.0).abs() < 0.1 {
-                                            "Pysty"
-                                        } else if (layer.cut_setting.scan_angle - 45.0).abs() < 0.1 {
-                                            "45°"
-                                        } else {
-                                            "Kulma"
-                                        };
-                                        ui.label(egui::RichText::new(angle_desc).small().weak());
-                                        ui.end_row();
-
-                                        ui.label("Ristiinpoltto:");
-                                        ui.checkbox(&mut layer.cut_setting.cross_hatch, "Cross-Hatch (+90°)");
-                                        ui.label(egui::RichText::new("2-suuntainen").small().weak());
-                                        ui.end_row();
-                                    }
-                                });
-
-                                // Ceramic Multi-Layer Paint Color Simulator & Mapper (Shown in GrayscalePower mode)
-                                if layer.cut_setting.mode == CutMode::Image
-                                    && layer.cut_setting.dither_mode == DitherMode::GrayscalePower
-                                {
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        if ui.checkbox(
-                                            &mut layer.cut_setting.ceramic_preview,
-                                            egui::RichText::new("Ceramic Paint Layer Simulator").strong().color(egui::Color32::from_rgb(255, 190, 80)),
-                                        )
-                                        .on_hover_text("Simulate multi-layer spray-painted ceramic tile colors directly on the canvas based on laser power % thresholds!")
-                                        .changed()
-                                        {
-                                            invalidate_img_preview = true;
-                                        }
-                                        if layer.cut_setting.ceramic_preview {
-                                            if ui.small_button("Reset Colors").clicked() {
-                                                layer.cut_setting.ceramic_bands = crate::document::default_ceramic_bands();
-                                                invalidate_img_preview = true;
-                                            }
-                                        }
-                                    });
-
-                                    if layer.cut_setting.ceramic_preview {
-                                        if layer.cut_setting.ceramic_bands.is_empty() {
-                                            layer.cut_setting.ceramic_bands = crate::document::default_ceramic_bands();
-                                        }
-                                        for band in layer.cut_setting.ceramic_bands.iter_mut() {
-                                            match band.label.as_str() {
-                                                "1. Pintamaali (Musta)" => band.label = "1. Top Coat (Black)".to_string(),
-                                                "2. Välikerros (Sininen)" => band.label = "2. Mid Coat (Blue)".to_string(),
-                                                "3. Pohjamaali (Keltainen/Kulta)" => band.label = "3. Base Coat (Yellow/Gold)".to_string(),
-                                                "4. Keraaminen laatta (Valkoinen)" => band.label = "4. Ceramic Tile (White)".to_string(),
-                                                _ => {}
-                                            }
-                                        }
-                                        ui.label(egui::RichText::new("Define paint coat colors & the max laser power (%) that reveals each coat:").small().weak());
-                                        let mut remove_idx = None;
-                                        for (b_idx, band) in layer.cut_setting.ceramic_bands.iter_mut().enumerate() {
-                                            ui.horizontal(|ui| {
-                                                let hex = band.color_hex.trim_start_matches('#');
-                                                let mut srgb = if hex.len() >= 6 {
-                                                    [
-                                                        u8::from_str_radix(&hex[0..2], 16).unwrap_or(128),
-                                                        u8::from_str_radix(&hex[2..4], 16).unwrap_or(128),
-                                                        u8::from_str_radix(&hex[4..6], 16).unwrap_or(128),
-                                                    ]
-                                                } else {
-                                                    [128, 128, 128]
-                                                };
-                                                if ui.color_edit_button_srgb(&mut srgb).changed() {
-                                                    band.color_hex = format!("#{:02X}{:02X}{:02X}", srgb[0], srgb[1], srgb[2]);
-                                                    invalidate_img_preview = true;
-                                                }
-                                                let text_w = (ui.available_width() - 102.0).max(155.0);
-                                                if ui.add(egui::TextEdit::singleline(&mut band.label).desired_width(text_w)).changed() {
-                                                    invalidate_img_preview = true;
-                                                }
-                                                ui.label("≤");
-                                                if ui.add(
-                                                    egui::DragValue::new(&mut band.max_power_pct)
-                                                        .speed(0.5)
-                                                        .range(0.0..=100.0)
-                                                        .suffix("%"),
-                                                ).on_hover_text("Up to this laser power %, this paint layer remains visible").changed() {
-                                                    invalidate_img_preview = true;
-                                                }
-                                                if ui.small_button("✖").on_hover_text("Remove paint coat").clicked() {
-                                                    remove_idx = Some(b_idx);
-                                                }
-                                            });
-                                        }
-                                        if let Some(ri) = remove_idx {
-                                            if layer.cut_setting.ceramic_bands.len() > 2 {
-                                                layer.cut_setting.ceramic_bands.remove(ri);
-                                                invalidate_img_preview = true;
-                                            }
-                                        }
-                                        if layer.cut_setting.ceramic_bands.len() < 8 {
-                                            if ui.small_button(tr("+ Add Paint Coat")).clicked() {
-                                                layer.cut_setting.ceramic_bands.push(crate::document::CeramicColorBand {
-                                                    label: format!("Coat {}", layer.cut_setting.ceramic_bands.len() + 1),
-                                                    max_power_pct: 90.0,
-                                                    color_hex: "#C8C8C8".to_string(),
-                                                });
-                                                invalidate_img_preview = true;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button(tr("⬇ Assign from Library")).on_hover_text("Open Material Library to apply a calibrated preset to this layer").clicked() {
-                                        open_mat_lib = true;
-                                    }
-                                    if ui.button(tr("⬆ Save to Library")).on_hover_text("Save this layer's speed, power, and passes into the Material Library").clicked() {
-                                        open_save_mat_dialog = true;
-                                    }
-                                });
-                            }
-                        });
-                    }
-                    if open_mat_lib {
-                        self.show_material_library = true;
-                    }
-                    if open_save_mat_dialog {
-                        self.open_save_layer_dialog();
-                    }
-                    if invalidate_img_preview {
-                        self.image_textures.clear();
-                        self.doc_version = self.doc_version.wrapping_add(1);
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-
-                    // -------------------------------------------------
-                    // 4. LASER JOGGING & CONTROL
-                    // -------------------------------------------------
-                    ui.horizontal(|ui| {
-                        ui.heading(tr("Laser Jogging"));
-                        if ui.button(tr("Open Jog Window")).on_hover_text("Open full laser control & jog window (Cmd+M)").clicked() {
-                            self.show_move_window = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label(tr("Step:"));
-                        match self.length_unit {
-                            LengthUnit::Millimeters => {
-                                ui.selectable_value(&mut self.jog_step, 1.0, "1mm");
-                                ui.selectable_value(&mut self.jog_step, 10.0, "10mm");
-                                ui.selectable_value(&mut self.jog_step, 50.0, "50mm");
-                            }
-                            LengthUnit::Inches => {
-                                ui.selectable_value(&mut self.jog_step, 2.54, "0.1\"");
-                                ui.selectable_value(&mut self.jog_step, 12.7, "0.5\"");
-                                ui.selectable_value(&mut self.jog_step, 25.4, "1.0\"");
-                            }
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.keyboard_jog_laser, tr("Keyboard Arrow Jogging"));
-                    });
-
-                    if self.device.is_physically_connected() || self.device.settings.enable_limit_switches {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Switches:"));
-                            let x_active = self.device.pin_limit_x;
-                            let y_active = self.device.pin_limit_y;
-
-                            let x_color = if x_active { egui::Color32::from_rgb(255, 60, 60) } else { egui::Color32::from_rgb(130, 150, 170) };
-                            let y_color = if y_active { egui::Color32::from_rgb(255, 60, 60) } else { egui::Color32::from_rgb(130, 150, 170) };
-
-                            ui.label(egui::RichText::new(format!("X: {}", if x_active { "TRIGGERED" } else { "Open" })).color(x_color).strong());
-                            ui.label(egui::RichText::new(format!("Y: {}", if y_active { "TRIGGERED" } else { "Open" })).color(y_color).strong());
-
-                            if self.device.pin_limit_z {
-                                ui.label(egui::RichText::new("Z: Triggered").color(egui::Color32::from_rgb(255, 120, 0)).strong());
-                            }
-
-                            if ui.small_button("Sync ($10=19, $21=1)").on_hover_text("Send $10=19 (real-time pin reporting) and $21=1 (hard limits protection) to GRBL").clicked() {
-                                self.device.send_raw("$10=19");
-                                self.device.send_raw("$21=1");
-                                self.device.send_realtime(b'?');
-                                self.status_msg = "Sent $10=19 and $21=1 to GRBL".to_string();
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Home Speed:"));
-                            if ui.add(egui::Slider::new(&mut self.device.settings.homing_speed, 100.0..=1200.0).suffix(" mm/min")).on_hover_text("Gentle seek speed for mechanical switch calibration (default 400 mm/min = 6.6 mm/s)").changed() {
-                                let _ = self.device.settings.save();
-                            }
-                        });
-                    }
-
-                    if self.device.grbl_state.starts_with("Alarm") {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("Status: {}", self.device.grbl_state)).color(egui::Color32::from_rgb(255, 60, 60)).strong());
-                            if ui.button(tr("Unlock ($X)")).clicked() {
-                                self.device.send_raw("$X");
-                                self.device.send_raw("$21=1");
-                            }
-                        });
-                    }
-
-                    let step = self.jog_step;
-                    let speed = self.jog_speed;
-
-                    let btn_size = egui::vec2(60.0, 26.0);
-                    let grid_w = 3.0 * btn_size.x + 2.0 * 4.0;
-                    let pad = ((ui.available_width() - grid_w) / 2.0).max(0.0);
-
-                    let is_origin_right = matches!(
-                        self.device.settings.origin_corner,
-                        crate::device::OriginCorner::TopRight | crate::device::OriginCorner::BottomRight
-                    );
-                    let is_origin_top = matches!(
-                        self.device.settings.origin_corner,
-                        crate::device::OriginCorner::TopLeft | crate::device::OriginCorner::TopRight
-                    );
-                    let (left_lbl, right_lbl) = if is_origin_right { ("X+", "X-") } else { ("X-", "X+") };
-                    let (up_lbl, down_lbl) = if is_origin_top { ("Y-", "Y+") } else { ("Y+", "Y-") };
-                    let nw_lbl = format!("{}{}", left_lbl, up_lbl);
-                    let ne_lbl = format!("{}{}", right_lbl, up_lbl);
-                    let sw_lbl = format!("{}{}", left_lbl, down_lbl);
-                    let se_lbl = format!("{}{}", right_lbl, down_lbl);
-
-                    ui.horizontal(|ui| {
-                        ui.add_space(pad);
-                        egui::Grid::new("jog_side_grid")
-                            .spacing([4.0, 4.0])
-                            .min_col_width(btn_size.x)
-                            .show(ui, |ui| {
-                                // Row 1: NW, Up, NE
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(&nw_lbl).size(11.0))).on_hover_text(format!("Move Up-Left ({})", nw_lbl)).clicked() {
-                                    self.device.jog_arrow(-1.0, 1.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(up_lbl).strong().size(14.0))).on_hover_text(format!("Move Up ({})", up_lbl)).clicked() {
-                                    self.device.jog_arrow(0.0, 1.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(&ne_lbl).size(11.0))).on_hover_text(format!("Move Up-Right ({})", ne_lbl)).clicked() {
-                                    self.device.jog_arrow(1.0, 1.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                ui.end_row();
-
-                                // Row 2: Left, 0,0, Right
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(left_lbl).strong().size(14.0))).on_hover_text(format!("Move Left ({})", left_lbl)).clicked() {
-                                    self.device.jog_arrow(-1.0, 0.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new("0,0").strong().size(14.0))).on_hover_text("Move to origin (X0 Y0)").clicked() {
-                                    self.device.go_to_origin();
-                                    ctx.request_repaint();
-                                }
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(right_lbl).strong().size(14.0))).on_hover_text(format!("Move Right ({})", right_lbl)).clicked() {
-                                    self.device.jog_arrow(1.0, 0.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                ui.end_row();
-
-                                // Row 3: SW, Down, SE
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(&sw_lbl).size(11.0))).on_hover_text(format!("Move Down-Left ({})", sw_lbl)).clicked() {
-                                    self.device.jog_arrow(-1.0, -1.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(down_lbl).strong().size(14.0))).on_hover_text(format!("Move Down ({})", down_lbl)).clicked() {
-                                    self.device.jog_arrow(0.0, -1.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                if ui.add_sized(btn_size, egui::Button::new(egui::RichText::new(&se_lbl).size(11.0))).on_hover_text(format!("Move Down-Right ({})", se_lbl)).clicked() {
-                                    self.device.jog_arrow(1.0, -1.0, step, speed);
-                                    ctx.request_repaint();
-                                }
-                                ui.end_row();
-                            });
-                    });
-
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(tr("Go to Corner:")).strong());
-
-                    let corner_btn_w = (ui.available_width() - 4.0) * 0.5;
-                    let corner_btn_size = egui::vec2(corner_btn_w, 24.0);
-
-                    ui.horizontal(|ui| {
-                        let (tl_x, tl_y) = self.device.get_corner_coordinates("top_left");
-                        let tl_text = format!("{} ({:.0},{:.0})", tr("Top-Left"), tl_x, tl_y);
-                        if ui.add_sized(corner_btn_size, egui::Button::new(tl_text))
-                            .on_hover_text(format!("Move laser head directly to top-left corner (X={:.1}, Y={:.1} mm)", tl_x, tl_y))
-                            .clicked()
-                        {
-                            self.device.go_to_corner("top_left");
-                            ctx.request_repaint();
-                        }
-
-                        let (tr_x, tr_y) = self.device.get_corner_coordinates("top_right");
-                        let tr_text = format!("{} ({:.0},{:.0})", tr("Top-Right"), tr_x, tr_y);
-                        if ui.add_sized(corner_btn_size, egui::Button::new(tr_text))
-                            .on_hover_text(format!("Move laser head directly to top-right corner (X={:.1}, Y={:.1} mm)", tr_x, tr_y))
-                            .clicked()
-                        {
-                            self.device.go_to_corner("top_right");
-                            ctx.request_repaint();
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        let (bl_x, bl_y) = self.device.get_corner_coordinates("bottom_left");
-                        let bl_text = format!("{} ({:.0},{:.0})", tr("Bottom-Left"), bl_x, bl_y);
-                        if ui.add_sized(corner_btn_size, egui::Button::new(bl_text))
-                            .on_hover_text(format!("Move laser head directly to bottom-left corner (X={:.1}, Y={:.1} mm)", bl_x, bl_y))
-                            .clicked()
-                        {
-                            self.device.go_to_corner("bottom_left");
-                            ctx.request_repaint();
-                        }
-
-                        let (br_x, br_y) = self.device.get_corner_coordinates("bottom_right");
-                        let br_text = format!("{} ({:.0},{:.0})", tr("Bottom-Right"), br_x, br_y);
-                        if ui.add_sized(corner_btn_size, egui::Button::new(br_text))
-                            .on_hover_text(format!("Move laser head directly to bottom-right corner (X={:.1}, Y={:.1} mm)", br_x, br_y))
-                            .clicked()
-                        {
-                            self.device.go_to_corner("bottom_right");
-                            ctx.request_repaint();
-                        }
-                    });
-
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        let set_origin_btn = egui::Button::new(
-                            egui::RichText::new(tr("Set Origin (0,0)")).strong().color(egui::Color32::WHITE)
-                        ).fill(egui::Color32::from_rgb(46, 125, 50)); // Forest green
-
-                        let has_switches = self.device.settings.enable_limit_switches;
-
-                        if has_switches {
-                            let is_homing = self.device.homing_phase.is_some();
-                            let half_w = (ui.available_width() - 4.0) * 0.55;
-
-                            if ui.add_sized([half_w, 26.0], set_origin_btn)
-                                .on_hover_text("Set current laser head position as (0,0) Work Origin (G92 X0 Y0)")
-                                .clicked()
-                            {
-                                self.device.set_origin_here();
-                            }
-
-                            let reset_btn = egui::Button::new(
-                                egui::RichText::new(if is_homing { tr("Abort") } else { tr("Switches") })
-                                    .strong()
-                                    .color(egui::Color32::WHITE)
-                            ).fill(if is_homing { egui::Color32::from_rgb(220, 50, 40) } else { egui::Color32::from_rgb(33, 115, 185) });
-
-                            if ui.add_sized([ui.available_width(), 26.0], reset_btn)
-                                .on_hover_text(if is_homing { "Click to immediately abort homing move" } else { "Move head to physical limit switches (requires working switches)" })
-                                .clicked()
-                            {
-                                if is_homing {
-                                    self.device.stop_job();
-                                } else {
-                                    self.device.start_mechanical_home_reset();
-                                }
-                            }
-                        } else {
-                            if ui.add_sized([ui.available_width(), 26.0], set_origin_btn)
-                                .on_hover_text("Set current laser head position as (0,0) Work Origin (G92 X0 Y0)")
-                                .clicked()
-                            {
-                                self.device.set_origin_here();
-                            }
-                        }
-                    });
-                    ui.add_space(3.0);
-
-                    ui.horizontal(|ui| {
-                        let is_on = self.device.is_weak_light_on;
-                        let weak_btn = egui::Button::new(
-                            egui::RichText::new(if is_on { tr("Beam ON") } else { tr("Weak Beam") })
-                                .color(if is_on { egui::Color32::WHITE } else { egui::Color32::from_rgb(200, 230, 255) }),
-                        ).fill(if is_on { egui::Color32::from_rgb(255, 69, 0) } else { egui::Color32::from_rgb(40, 70, 110) });
-
-                        if ui.add(weak_btn).clicked() {
-                            self.device.toggle_weak_light();
-                        }
-
-                        if ui.button(tr("Box Frame")).clicked() {
-                            self.start_box_frame();
-                        }
-
-                        if ui.button(tr("Contour")).clicked() {
-                            self.start_contour_frame();
-                        }
-                    });
-
-                    ui.add_space(2.0);
-                    let is_capturing = self.oneshot_snapshot.is_some();
-                    let snap_btn = egui::Button::new(
-                        egui::RichText::new(if is_capturing { tr("Capturing Bed Photo...") } else { tr("Update Bed Overlay (Camera)") })
-                            .strong()
-                            .color(if is_capturing { egui::Color32::from_rgb(255, 230, 80) } else { egui::Color32::WHITE })
-                    ).fill(if is_capturing { egui::Color32::from_rgb(180, 100, 20) } else { egui::Color32::from_rgb(33, 115, 185) });
-
-                    if ui.add_sized([ui.available_width(), 25.0], snap_btn)
-                        .on_hover_text("Capture a fresh photo of the bed with your material (Cmd+U)")
-                        .clicked()
-                    {
-                        self.trigger_update_overlay();
-                    }
-
-                    ui.add_space(3.0);
-                    ui.collapsing(tr("Custom Soft Limits (Corners)"), |ui| {
-                        if ui.checkbox(&mut self.device.settings.custom_boundaries.enabled, tr("Enforce learned soft limits")).changed() {
-                            let _ = self.device.settings.save();
-                        }
-                        ui.label(tr("Jog laser to corner and save:"));
-                        ui.horizontal_wrapped(|ui| {
-                            let bl_label = match self.device.settings.custom_boundaries.corner_bottom_left {
-                                Some((x, y)) => format!("[{}] {} ({:.0},{:.0})", tr("Set"), tr("Bottom-Left"), x, y),
-                                None => tr("Bottom-Left").to_string(),
-                            };
-                            if ui.button(bl_label).on_hover_text("Save current position as bottom-left corner").clicked() {
-                                self.device.save_boundary_corner("bottom_left");
-                            }
-
-                            let br_label = match self.device.settings.custom_boundaries.corner_bottom_right {
-                                Some((x, y)) => format!("[{}] {} ({:.0},{:.0})", tr("Set"), tr("Bottom-Right"), x, y),
-                                None => tr("Bottom-Right").to_string(),
-                            };
-                            if ui.button(br_label).on_hover_text("Save current position as bottom-right corner").clicked() {
-                                self.device.save_boundary_corner("bottom_right");
-                            }
-                        });
-
-                        ui.horizontal_wrapped(|ui| {
-                            let tl_label = match self.device.settings.custom_boundaries.corner_top_left {
-                                Some((x, y)) => format!("[{}] {} ({:.0},{:.0})", tr("Set"), tr("Top-Left"), x, y),
-                                None => tr("Top-Left").to_string(),
-                            };
-                            if ui.button(tl_label).on_hover_text("Save current position as top-left corner").clicked() {
-                                self.device.save_boundary_corner("top_left");
-                            }
-
-                            let tr_label = match self.device.settings.custom_boundaries.corner_top_right {
-                                Some((x, y)) => format!("[{}] {} ({:.0},{:.0})", tr("Set"), tr("Top-Right"), x, y),
-                                None => tr("Top-Right").to_string(),
-                            };
-                            if ui.button(tr_label).on_hover_text("Save current position as top-right corner").clicked() {
-                                self.device.save_boundary_corner("top_right");
-                            }
-                        });
-
-                        if let (Some(min_x), Some(max_x), Some(min_y), Some(max_y)) = (
-                            self.device.settings.custom_boundaries.min_x,
-                            self.device.settings.custom_boundaries.max_x,
-                            self.device.settings.custom_boundaries.min_y,
-                            self.device.settings.custom_boundaries.max_y,
-                        ) {
-                            let b_color = if self.device.settings.custom_boundaries.enabled {
-                                self.color_green()
-                            } else {
-                                egui::Color32::GRAY
-                            };
-                            ui.label(egui::RichText::new(format!(
-                                "Limits: X: {:.1}..{:.1}, Y: {:.1}..{:.1} mm ({:.0}x{:.0})",
-                                min_x, max_x, min_y, max_y, (max_x - min_x).abs(), (max_y - min_y).abs()
-                            )).color(b_color).strong());
-                        }
-
-                        if ui.button(tr("Clear Custom Limits")).clicked() {
-                            self.device.clear_boundary_corners();
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.heading(tr("Job Execution (G-Code)"));
-
-                    if !self.device.is_job_running {
-                        let est = self.get_job_estimate();
-                        ui.label(
-                            egui::RichText::new(format!("{} ~{}", tr("Estimated Time:"), est.formatted_time))
-                                .strong()
-                                .color(self.color_blue()),
-                        );
-                        ui.add_space(2.0);
-
-                        let start_btn = egui::Button::new(
-                            egui::RichText::new(tr(" START JOB (CUT) ")).strong().color(egui::Color32::WHITE),
-                        ).fill(egui::Color32::from_rgb(34, 139, 34));
-                        if ui.add_sized([ui.available_width(), 32.0], start_btn).on_hover_text("Optimize and run cut job with laser").clicked() {
-                            self.start_job();
-                        }
-                    } else {
-                        ui.horizontal(|ui| {
-                            if self.device.is_job_paused {
-                                let resume_btn = egui::Button::new(
-                                    egui::RichText::new(tr(" RESUME ")).strong().color(egui::Color32::WHITE),
-                                ).fill(egui::Color32::from_rgb(0, 140, 255));
-                                if ui.add_sized([ui.available_width() * 0.5 - 4.0, 30.0], resume_btn).clicked() {
-                                    self.device.resume_job();
-                                }
-                            } else {
-                                let pause_btn = egui::Button::new(
-                                    egui::RichText::new(tr(" PAUSE ")).strong().color(egui::Color32::BLACK),
-                                ).fill(egui::Color32::from_rgb(255, 193, 7));
-                                if ui.add_sized([ui.available_width() * 0.5 - 4.0, 30.0], pause_btn).clicked() {
-                                    self.device.pause_job();
-                                }
-                            }
-
-                            let stop_btn = egui::Button::new(
-                                egui::RichText::new(tr(" STOP ")).strong().color(egui::Color32::WHITE),
-                            ).fill(egui::Color32::RED);
-                            if ui.add_sized([ui.available_width(), 30.0], stop_btn).clicked() {
-                                self.device.stop_job();
-                            }
-                        });
-
-                        let pct = self.device.job_progress;
-                        ui.add(egui::ProgressBar::new(pct).text(format!("{:.1}% ({}/{})", pct * 100.0, self.device.job_idx, self.device.job_total_lines)));
-
-                        if let Some(st) = self.device.job_start_instant {
-                            let elapsed = st.elapsed().as_secs_f64();
-                            let elapsed_str = crate::simulator::Simulator::format_duration(elapsed);
-                            let remaining_sec = if pct > 0.05 {
-                                let rate_est = elapsed / (pct as f64).clamp(0.01, 1.0);
-                                let model_rem = (self.device.job_estimated_total_sec - elapsed).max(0.0);
-                                let prog_rem = (rate_est - elapsed).max(0.0);
-                                (model_rem * 0.3 + prog_rem * 0.7).max(0.0)
-                            } else {
-                                (self.device.job_estimated_total_sec - elapsed).max(0.0)
-                            };
-                            let rem_str = crate::simulator::Simulator::format_duration(remaining_sec);
-
-                            let c_blue = self.color_blue();
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("{} {}", tr("Elapsed:"), elapsed_str)).size(11.5));
-                                ui.label("|");
-                                ui.label(egui::RichText::new(format!("{} ~{}", tr("Remaining:"), rem_str)).strong().color(c_blue).size(11.5));
-                            });
-                        }
-                        if self.device.is_job_paused {
-                            ui.label(egui::RichText::new(tr("JOB PAUSED")).strong().color(self.color_orange()));
-                        }
-                    }
-
-                    #[cfg(target_os = "macos")]
-                    {
-                        ui.add_space(4.0);
-                        ui.collapsing(tr("Apple Shortcuts Automation (macOS)"), |ui| {
-                            ui.label(
-                                egui::RichText::new("Automatically trigger macOS Shortcuts (e.g. smart plug, exhaust fan, or notification) when a burn job starts or finishes.")
-                                    .small()
-                                    .weak(),
-                            );
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Load Shortcuts List").on_hover_text("Fetch installed Apple Shortcuts from macOS").clicked() {
-                                    self.available_shortcuts = crate::device::DeviceManager::list_macos_shortcuts();
-                                }
-                                if !self.available_shortcuts.is_empty() {
-                                    ui.label(egui::RichText::new(format!("({} found)", self.available_shortcuts.len())).small().weak());
-                                }
-                            });
-                            ui.add_space(2.0);
-
-                            // 1. On Job Start
-                            if ui.checkbox(&mut self.device.settings.run_shortcut_on_start, "Run Shortcut when Job Starts").changed() {
-                                let _ = self.device.settings.save();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Start:");
-                                if ui.add(
-                                    egui::TextEdit::singleline(&mut self.device.settings.shortcut_on_start_name)
-                                        .hint_text("Shortcut name (e.g. Pöytä päälle)")
-                                        .desired_width(155.0),
-                                ).changed() {
-                                    let _ = self.device.settings.save();
-                                }
-                                if !self.available_shortcuts.is_empty() {
-                                    egui::ComboBox::from_id_salt("shortcut_start_picker")
-                                        .selected_text("Pick")
-                                        .width(55.0)
-                                        .show_ui(ui, |ui| {
-                                            for sc in &self.available_shortcuts {
-                                                if ui.selectable_label(self.device.settings.shortcut_on_start_name == *sc, sc).clicked() {
-                                                    self.device.settings.shortcut_on_start_name = sc.clone();
-                                                    let _ = self.device.settings.save();
-                                                }
-                                            }
-                                        });
-                                }
-                                if ui.small_button("Test").on_hover_text("Run this Shortcut now").clicked() {
-                                    let name = self.device.settings.shortcut_on_start_name.clone();
-                                    self.device.trigger_macos_shortcut(&name, "Manual Test");
-                                }
-                            });
-
-                            ui.add_space(4.0);
-
-                            // 2. On Job Complete
-                            if ui.checkbox(&mut self.device.settings.run_shortcut_on_complete, "Run Shortcut when Job Finishes").changed() {
-                                let _ = self.device.settings.save();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Done:");
-                                if ui.add(
-                                    egui::TextEdit::singleline(&mut self.device.settings.shortcut_on_complete_name)
-                                        .hint_text("Shortcut name (e.g. Laser valmis)")
-                                        .desired_width(155.0),
-                                ).changed() {
-                                    let _ = self.device.settings.save();
-                                }
-                                if !self.available_shortcuts.is_empty() {
-                                    egui::ComboBox::from_id_salt("shortcut_done_picker")
-                                        .selected_text("Pick")
-                                        .width(55.0)
-                                        .show_ui(ui, |ui| {
-                                            for sc in &self.available_shortcuts {
-                                                if ui.selectable_label(self.device.settings.shortcut_on_complete_name == *sc, sc).clicked() {
-                                                    self.device.settings.shortcut_on_complete_name = sc.clone();
-                                                    let _ = self.device.settings.save();
-                                                }
-                                            }
-                                        });
-                                }
-                                if ui.small_button("Test").on_hover_text("Run this Shortcut now").clicked() {
-                                    let name = self.device.settings.shortcut_on_complete_name.clone();
-                                    self.device.trigger_macos_shortcut(&name, "Manual Test");
-                                }
-                            });
-                        });
-                    }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.heading(tr("Simulation Stats"));
-
-                    let stats = self.get_job_estimate();
-                    ui.label(format!("{} {:.1} mm", tr("Cut Distance:"), stats.total_cut_distance_mm));
-                    ui.label(format!("{} {:.1} mm", tr("Rapid Distance:"), stats.total_rapid_distance_mm));
-                    ui.label(egui::RichText::new(format!("{} {}", tr("Est. Time:"), stats.formatted_time)).strong().color(egui::Color32::from_rgb(0, 180, 255)));
-                });
-            });
-
-        // -------------------------------------------------------------
-        // DATA TRAFFIC LOG PANEL (Docked immediately left of the right inspector)
-        // -------------------------------------------------------------
-        if self.show_traffic_panel {
-            egui::SidePanel::right("serial_traffic_panel")
-                .resizable(true)
-                .default_width(240.0)
-                .min_width(190.0)
-                .max_width(420.0)
-                .show(ctx, |ui| {
-                    let lang = self.device.settings.language;
-                    let tr = |k| crate::i18n::t(k, lang);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(tr("Data Traffic (TX / RX)")).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Hide Data Traffic panel").clicked() {
-                                self.show_traffic_panel = false;
-                            }
-                            if ui.small_button(tr("Clear")).on_hover_text("Clear traffic history").clicked() {
-                                self.device.console_history.clear();
-                            }
-                        });
-                    });
-
-                    ui.separator();
-
-                    // File logging checkbox & Open Log File button
-                    ui.horizontal(|ui| {
-                        let log_path_str = crate::device::DeviceSettings::traffic_log_path()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "~/Documents/PhotonCAM_traffic.log".to_string());
-                        if ui.checkbox(&mut self.device.settings.save_traffic_log, tr("Save to Log File"))
-                            .on_hover_text(format!("Record all TX/RX data traffic to:\n{}", log_path_str))
-                            .changed()
-                        {
-                            let _ = self.device.settings.save();
-                            if self.device.settings.save_traffic_log {
-                                self.device.log(&format!("[LOG] File logging enabled -> {}", log_path_str));
-                            } else {
-                                self.device.log("[LOG] File logging disabled");
-                            }
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(tr("Open Log")).on_hover_text(format!("Open log file:\n{}", log_path_str)).clicked() {
-                                if let Some(path) = crate::device::DeviceSettings::traffic_log_path() {
-                                    if !path.exists() {
-                                        let _ = std::fs::write(&path, "# PhotonCAM Data Traffic Log\n");
-                                    }
-                                    #[cfg(target_os = "macos")]
-                                    let _ = std::process::Command::new("open").arg(&path).spawn();
-                                    #[cfg(target_os = "windows")]
-                                    let _ = std::process::Command::new("explorer").arg(&path).spawn();
-                                    #[cfg(target_os = "linux")]
-                                    let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                                }
-                            }
-                        });
-                    });
-
-                    // Filter options
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.explain_traffic_codes, tr("Explain"))
-                            .on_hover_text("Append human-readable English descriptions after G-code and GRBL commands/responses");
-                        if ui.checkbox(&mut self.device.settings.log_status_polls, "<Status>")
-                            .on_hover_text("Include periodic GRBL status frames (<Idle|MPos:...>) in log")
-                            .changed()
-                        {
-                            let _ = self.device.settings.save();
-                        }
-                        ui.checkbox(&mut self.hide_ok_in_traffic_log, tr("Hide 'ok'"))
-                            .on_hover_text("Hide routine '< ok' acknowledgements to keep view clean");
-                    });
-
-                    // Connection & queue summary badge
-                    let c_green = self.color_green();
-                    let c_orange = self.color_orange();
-                    let c_blue = self.color_blue();
-                    let c_red = self.color_red();
-                    ui.horizontal(|ui| {
-                        let status_color = match self.device.status {
-                            crate::device::ConnectionStatus::Connected => c_green,
-                            crate::device::ConnectionStatus::Connecting => c_orange,
-                            crate::device::ConnectionStatus::Busy => c_blue,
-                            crate::device::ConnectionStatus::Disconnected => egui::Color32::GRAY,
-                            crate::device::ConnectionStatus::Alarm => c_red,
-                        };
-                        let (dot_rect, _) = ui.allocate_exact_size(egui::Vec2::new(10.0, 10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 4.5, status_color);
-                        ui.label(egui::RichText::new(format!("{:?} ({})", self.device.status, self.device.grbl_state)).strong().color(status_color));
-                        if self.device.is_job_running {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "TX: {}/{}",
-                                    self.device.job_idx, self.device.job_total_lines
-                                ))
-                                .small()
-                                .strong()
-                                .color(c_blue),
-                            );
-                        }
-                    });
-
-                    ui.separator();
-
-                    // Allocate the bottom G-code command bar first with generous breathing room
-                    egui::TopBottomPanel::bottom("traffic_cmd_footer")
-                        .show_separator_line(false)
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                            left: 2,
-                            right: 2,
-                            top: 8,
-                            bottom: 10,
-                        }))
-                        .show_inside(ui, |ui| {
-                            ui.label(egui::RichText::new(tr("Send G-code Command:")).small().strong());
-                            ui.add_space(3.0);
-                            ui.horizontal(|ui| {
-                                let send_btn_w = 54.0;
-                                let text_w = (ui.available_width() - send_btn_w - 8.0).max(60.0);
-                                let resp = ui.add_sized(
-                                    [text_w, 24.0],
-                                    egui::TextEdit::singleline(&mut self.command_input)
-                                        .hint_text("e.g. $$, $X, G0 X10..."),
-                                );
-                                let send_clicked = ui.add_sized([send_btn_w, 24.0], egui::Button::new(tr("Send"))).clicked();
-                                if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                                    || send_clicked
-                                {
-                                    let cmd = self.command_input.trim().to_string();
-                                    if !cmd.is_empty() {
-                                        self.device.send_raw(&cmd);
-                                        self.command_input.clear();
-                                    }
-                                }
-                            });
-                        });
-
-                    // Fill the remaining middle area with the dark terminal log
-                    let available_h = (ui.available_height() - 14.0).max(80.0);
-
-                    egui::Frame::canvas(ui.style())
-                        .fill(egui::Color32::from_rgb(16, 18, 22))
-                        .inner_margin(6.0)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("traffic_panel_scroll")
-                                .max_height(available_h)
-                                .auto_shrink([false, false])
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    for line in &self.device.console_history {
-                                        if self.hide_ok_in_traffic_log
-                                            && (line == "< ok" || line == "ok")
-                                        {
-                                            continue;
-                                        }
-                                        let color = if line.starts_with('>') {
-                                            egui::Color32::from_rgb(110, 205, 255) // TX (Computer -> Laser)
-                                        } else if line.contains("ALARM")
-                                            || line.contains("error")
-                                            || line.contains("[ERROR]")
-                                        {
-                                            egui::Color32::from_rgb(255, 95, 95) // Error / Alarm
-                                        } else if line.starts_with('<') || line == "ok" {
-                                            egui::Color32::from_rgb(130, 235, 145) // RX (Laser -> Computer)
-                                        } else if line.starts_with('[') {
-                                            egui::Color32::from_rgb(255, 210, 110) // System / Job event
-                                        } else {
-                                            egui::Color32::from_rgb(205, 205, 205)
-                                        };
-                                        if self.explain_traffic_codes {
-                                            if let Some(expl) = crate::device::DeviceManager::explain_traffic_line(line) {
-                                                let mut job = egui::text::LayoutJob::default();
-                                                job.append(
-                                                    line,
-                                                    0.0,
-                                                    egui::TextFormat {
-                                                        font_id: egui::FontId::monospace(11.5),
-                                                        color,
-                                                        ..Default::default()
-                                                    },
-                                                );
-                                                job.append(
-                                                    &format!("  ({})", expl),
-                                                    0.0,
-                                                    egui::TextFormat {
-                                                        font_id: egui::FontId::proportional(11.0),
-                                                        color: egui::Color32::from_rgb(160, 175, 195),
-                                                        ..Default::default()
-                                                    },
-                                                );
-                                                ui.label(job);
-                                                continue;
-                                            }
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(line)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(color),
-                                        );
-                                    }
-                                });
-                        });
-                });
-        }
+        self.render_properties_window(ctx);
+        self.render_objects_window(ctx);
+        self.render_job_control_window(ctx);
+        self.render_traffic_window(ctx);
 
         // -------------------------------------------------------------
         // CENTER 2D CAD CANVAS (Full interactive moving, sizing, drawing)
@@ -9069,11 +7414,14 @@ impl eframe::App for LaserBurnApp {
             let mut close_dialog = false;
             let mut do_add_text = false;
             let mut is_open = true;
+            let (def_pos, def_size) = self.window_pos_size("text_tool_dialog", [180.0, 90.0], [440.0, 560.0]);
 
-            egui::Window::new(tr("Text Tool"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Text Tool"))
+                .id(egui::Id::new("text_tool_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(380.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading(tr("Text Creation for Laser"));
@@ -9131,6 +7479,68 @@ impl eframe::App for LaserBurnApp {
                     ui.horizontal(|ui| {
                         ui.label("Height (mm):");
                         ui.add(egui::Slider::new(&mut self.text_font_size, 3.0..=120.0).suffix(" mm"));
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Kirjainväli (Tracking):");
+                        ui.add(egui::Slider::new(&mut self.text_letter_spacing, 0.7..=2.5).suffix("x"));
+                        if ui.small_button("1.0x").on_hover_text("Normaali kirjainväli").clicked() {
+                            self.text_letter_spacing = 1.0;
+                        }
+                        if ui.small_button("+15% (Puu)").on_hover_text("Suositeltu puukaiverrukseen ja leikkuulaudoille (1.15x), jotta viivat eivät sulaudu yhteen puunsyiden mukana").clicked() {
+                            self.text_letter_spacing = 1.15;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Riviväli (Line):");
+                        ui.add(egui::Slider::new(&mut self.text_line_spacing, 0.8..=3.0).suffix("x"));
+                        if ui.small_button("1.2x").on_hover_text("Normaali riviväli").clicked() {
+                            self.text_line_spacing = 1.2;
+                        }
+                        if ui.small_button("1.4x (Resepti)").on_hover_text("Väljempi riviväli ainesosalistoille ja ohjeille").clicked() {
+                            self.text_line_spacing = 1.4;
+                        }
+                    });
+
+                    ui.collapsing("💡 Vinkkejä reseptin asetteluun leikkuulaudalle (Puukaiverrus)", |ui| {
+                        ui.label(egui::RichText::new("Puukaiverruksen kultaiset säännöt:").strong().color(egui::Color32::from_rgb(255, 193, 7)));
+                        ui.label("• Yhdistä kaksi fonttia: Otsikossa näyttävä kaunokirjoitus (Satisfy tai Alex Brush) ja reseptissä selkeä käsiala (Caveat, Kalam tai Patrick Hand).");
+                        ui.label("• Säädä kirjainväliä (tracking): Lisää kirjaimille hieman väljyyttä (esim. 1.15x), jotta kaiverrusjälki ei sulaudu yhteen puun syiden mukana.");
+                        ui.label("• Vältä liian pientä tekstiä: Pidä leipätekstin koko vähintään 12–14 mm korkeana, jotta ä- ja ö-pisteet sekä pienet silmukat (e, a) erottuvat selkeästi.");
+
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Pika-asetukset yhdellä klikkauksella:").italics());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("📌 Otsikko (Satisfy 24mm, 1.10x)").clicked() {
+                                self.text_font_name = "✍ Satisfy (Perinteinen kaunokirjoitus / Otsikot)".to_string();
+                                self.text_font_path = "embedded:Satisfy".to_string();
+                                self.text_font_size = 24.0;
+                                self.text_letter_spacing = 1.10;
+                                self.text_is_singleline = false;
+                            }
+                            if ui.button("📝 Mitat & Ainesosat (Kalam 14mm, 1.15x)").clicked() {
+                                self.text_font_name = "✍ Kalam (Rento käsiala / Ainesosat & Mitat)".to_string();
+                                self.text_font_path = "embedded:Kalam".to_string();
+                                self.text_font_size = 14.0;
+                                self.text_letter_spacing = 1.15;
+                                self.text_is_singleline = false;
+                            }
+                            if ui.button("✍ Käsiala (Caveat 15mm, 1.15x)").clicked() {
+                                self.text_font_name = "✍ Caveat (Luonnollinen käsiala / Puukaiverrus)".to_string();
+                                self.text_font_path = "embedded:Caveat".to_string();
+                                self.text_font_size = 15.0;
+                                self.text_letter_spacing = 1.15;
+                                self.text_is_singleline = false;
+                            }
+                            if ui.button("👵 Reseptiohje (Patrick Hand 13mm, 1.15x)").clicked() {
+                                self.text_font_name = "✍ Patrick Hand (Selkeä tekstaus / Äidin reseptit)".to_string();
+                                self.text_font_path = "embedded:PatrickHand".to_string();
+                                self.text_font_size = 13.0;
+                                self.text_letter_spacing = 1.15;
+                                self.text_is_singleline = false;
+                            }
+                        });
                     });
 
                     ui.horizontal(|ui| {
@@ -9202,6 +7612,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("text_tool_dialog", r.response.rect);
+            }
             if do_add_text {
                 self.add_text_to_document();
             }
@@ -9219,11 +7632,14 @@ impl eframe::App for LaserBurnApp {
             let mut close_offset = false;
             let mut do_apply_offset = false;
             let mut is_open = true;
+            let (def_pos, def_size) = self.window_pos_size("offset_shapes_dialog", [200.0, 100.0], [340.0, 280.0]);
 
-            egui::Window::new(tr("Offset Shapes (Contour)"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Offset Shapes (Contour)"))
+                .id(egui::Id::new("offset_shapes_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(340.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading(tr("Create Contour Offset"));
@@ -9275,6 +7691,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("offset_shapes_dialog", r.response.rect);
+            }
             if do_apply_offset {
                 self.apply_offset_selected();
             }
@@ -9292,11 +7711,14 @@ impl eframe::App for LaserBurnApp {
             let mut close_grid = false;
             let mut do_apply = false;
             let mut is_open = true;
+            let (def_pos, def_size) = self.window_pos_size("grid_array_dialog", [220.0, 110.0], [340.0, 320.0]);
 
-            egui::Window::new(tr("Grid Array"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Grid Array"))
+                .id(egui::Id::new("grid_array_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(340.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading("Duplicate Grid Array");
@@ -9347,6 +7769,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("grid_array_dialog", r.response.rect);
+            }
             if do_apply {
                 self.apply_grid_array();
             }
@@ -9364,11 +7789,14 @@ impl eframe::App for LaserBurnApp {
             let mut close_radial = false;
             let mut do_apply = false;
             let mut is_open = true;
+            let (def_pos, def_size) = self.window_pos_size("radial_array_dialog", [240.0, 120.0], [340.0, 340.0]);
 
-            egui::Window::new(tr("Radial Array (Circular)"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Radial Array (Circular)"))
+                .id(egui::Id::new("radial_array_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(340.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading(tr("Duplicate Radial Array"));
@@ -9419,6 +7847,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("radial_array_dialog", r.response.rect);
+            }
             if do_apply {
                 self.apply_radial_array();
             }
@@ -9444,11 +7875,14 @@ impl eframe::App for LaserBurnApp {
 
             let count = self.trace_preview_polylines.len();
             let total_pts: usize = self.trace_preview_polylines.iter().map(|p| p.points.len()).sum();
+            let (def_pos, def_size) = self.window_pos_size("trace_image_dialog", [150.0, 80.0], [400.0, 500.0]);
 
-            egui::Window::new(tr("Trace Image (Bitmap to Vector)"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Trace Image (Bitmap to Vector)"))
+                .id(egui::Id::new("trace_image_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(400.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading(tr("Trace Raster Image to Vectors"));
@@ -9583,6 +8017,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("trace_image_dialog", r.response.rect);
+            }
             if do_trace {
                 self.apply_trace_image();
             }
@@ -9601,11 +8038,14 @@ impl eframe::App for LaserBurnApp {
             let tr = |k| crate::i18n::t(k, lang);
             let mut close_profiles = false;
             let mut is_open = true;
+            let (def_pos, def_size) = self.window_pos_size("machine_profiles_dialog", [180.0, 90.0], [460.0, 420.0]);
 
-            egui::Window::new(tr("Manage Machine Profiles"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Manage Machine Profiles"))
+                .id(egui::Id::new("machine_profiles_dialog"))
+                .collapsible(true)
                 .resizable(true)
-                .default_width(460.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading(tr("Laser Machine Profiles"));
@@ -9683,6 +8123,9 @@ impl eframe::App for LaserBurnApp {
                     }
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("machine_profiles_dialog", r.response.rect);
+            }
             if close_profiles || !is_open {
                 self.show_device_profiles_window = false;
             }
@@ -9697,11 +8140,14 @@ impl eframe::App for LaserBurnApp {
             let mut close_mat = false;
             let mut do_gen_mat = false;
             let mut is_open = true;
+            let (def_pos, def_size) = self.window_pos_size("material_test_dialog", [170.0, 75.0], [450.0, 520.0]);
 
-            egui::Window::new(tr("Material Test Generator"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Material Test Generator"))
+                .id(egui::Id::new("material_test_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(390.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading("Power vs. Speed Test Matrix");
@@ -9712,11 +8158,70 @@ impl eframe::App for LaserBurnApp {
                     );
                     ui.add_space(6.0);
 
+                    // Quick presets
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Presets:").strong());
+                        if ui.button("Slow Cut (10-40)").clicked() {
+                            self.mat_test_is_engrave = false;
+                            self.mat_test_speed_in_mm_min = false;
+                            self.mat_test_min_speed = 10.0;
+                            self.mat_test_max_speed = 40.0;
+                            self.mat_test_min_power = 60.0;
+                            self.mat_test_max_power = 100.0;
+                            self.mat_test_rows = 4;
+                            self.mat_test_cols = 5;
+                        }
+                        if ui.button("Standard Cut (20-80)").clicked() {
+                            self.mat_test_is_engrave = false;
+                            self.mat_test_speed_in_mm_min = false;
+                            self.mat_test_min_speed = 20.0;
+                            self.mat_test_max_speed = 80.0;
+                            self.mat_test_min_power = 50.0;
+                            self.mat_test_max_power = 100.0;
+                            self.mat_test_rows = 5;
+                            self.mat_test_cols = 5;
+                        }
+                        if ui.button("Fast Engrave (50-250)").clicked() {
+                            self.mat_test_is_engrave = true;
+                            self.mat_test_speed_in_mm_min = false;
+                            self.mat_test_min_speed = 50.0;
+                            self.mat_test_max_speed = 250.0;
+                            self.mat_test_min_power = 10.0;
+                            self.mat_test_max_power = 90.0;
+                            self.mat_test_rows = 5;
+                            self.mat_test_cols = 5;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Test Mode:").strong());
-                        ui.radio_value(&mut self.mat_test_is_engrave, true, "Engrave / Ceramic Paint (Grayscale PWM)");
+                        ui.radio_value(&mut self.mat_test_is_engrave, true, "Engrave (Grayscale PWM)");
                         ui.radio_value(&mut self.mat_test_is_engrave, false, "Vector Cut (Line)");
                     });
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Speed Unit:").strong());
+                        if ui.radio_value(&mut self.mat_test_speed_in_mm_min, false, "mm/s").clicked() {
+                            if self.mat_test_min_speed > 300.0 {
+                                self.mat_test_min_speed = (self.mat_test_min_speed / 60.0).max(10.0);
+                                self.mat_test_max_speed = (self.mat_test_max_speed / 60.0).max(10.0);
+                            }
+                        }
+                        if ui.radio_value(&mut self.mat_test_speed_in_mm_min, true, "mm/min").clicked() {
+                            if self.mat_test_min_speed < 100.0 {
+                                self.mat_test_min_speed *= 60.0;
+                                self.mat_test_max_speed *= 60.0;
+                            }
+                        }
+                    });
+
+                    let (spd_suffix, spd_step, spd_range) = if self.mat_test_speed_in_mm_min {
+                        (" mm/min", 50.0, 100.0..=60000.0)
+                    } else {
+                        (" mm/s", 1.0, 5.0..=1000.0)
+                    };
 
                     ui.add_space(4.0);
                     egui::Grid::new("mat_test_params_grid")
@@ -9734,9 +8239,9 @@ impl eframe::App for LaserBurnApp {
                             ui.end_row();
 
                             ui.label("Min Speed:");
-                            ui.add(egui::DragValue::new(&mut self.mat_test_min_speed).speed(1.0).range(1.0..=1000.0).suffix(" mm/s"));
+                            ui.add(egui::DragValue::new(&mut self.mat_test_min_speed).speed(spd_step).range(spd_range.clone()).suffix(spd_suffix));
                             ui.label("Max Speed:");
-                            ui.add(egui::DragValue::new(&mut self.mat_test_max_speed).speed(1.0).range(1.0..=1000.0).suffix(" mm/s"));
+                            ui.add(egui::DragValue::new(&mut self.mat_test_max_speed).speed(spd_step).range(spd_range).suffix(spd_suffix));
                             ui.end_row();
 
                             ui.label("Min Power:");
@@ -9767,6 +8272,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("material_test_dialog", r.response.rect);
+            }
             if do_gen_mat {
                 self.generate_material_test_grid();
             }
@@ -9782,6 +8290,7 @@ impl eframe::App for LaserBurnApp {
         self.show_save_material_dialog_window(ctx);
         self.show_preview_simulator_window(ctx);
         self.show_nesting_dialog_window(ctx);
+        self.show_generators_dialog_windows(ctx);
         self.show_depth_test_dialog_window(ctx);
 
         // -------------------------------------------------------------
@@ -9792,11 +8301,14 @@ impl eframe::App for LaserBurnApp {
             let tr = |k| crate::i18n::t(k, lang);
             let c_green = self.color_green();
             let c_orange = self.color_orange();
-            egui::Window::new(tr("Device Connection & Console"))
-                .collapsible(false)
+            let (def_pos, def_size) = self.window_pos_size("connection_console_dialog", [100.0, 100.0], [450.0, 480.0]);
+
+            let resp = egui::Window::new(tr("Device Connection & Console"))
+                .id(egui::Id::new("connection_console_dialog"))
+                .collapsible(true)
                 .resizable(true)
-                .default_width(450.0)
-                .default_height(480.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut self.show_connection_window)
                 .show(ctx, |ui| {
                     ui.heading(tr("Serial Port & Controller Connection"));
@@ -9976,6 +8488,10 @@ impl eframe::App for LaserBurnApp {
                         }
                     });
                 });
+
+            if let Some(r) = resp {
+                self.record_window_rect("connection_console_dialog", r.response.rect);
+            }
         }
 
         // -------------------------------------------------------------
@@ -9989,11 +8505,14 @@ impl eframe::App for LaserBurnApp {
             let mut do_start_contour_frame = false;
             let c_green = self.color_green();
             let c_orange = self.color_orange();
+            let (def_pos, def_size) = self.window_pos_size("laser_control_dialog", [140.0, 100.0], [380.0, 520.0]);
 
-            egui::Window::new(tr("Laser Control & Positioning"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Laser Control & Positioning"))
+                .id(egui::Id::new("laser_control_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(380.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut self.show_move_window)
                 .show(ctx, |ui| {
                     ui.heading(tr("Laser Head Positioning & Jog"));
@@ -10047,6 +8566,10 @@ impl eframe::App for LaserBurnApp {
                     ui.horizontal(|ui| {
                         ui.label("Speed (mm/min):");
                         ui.add(egui::Slider::new(&mut self.jog_speed, 500.0..=8000.0).suffix(" mm/min"));
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.keyboard_jog_laser, tr("Keyboard Arrow Jogging"));
                     });
 
                     ui.add_space(4.0);
@@ -10387,6 +8910,9 @@ impl eframe::App for LaserBurnApp {
                     }
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("laser_control_dialog", r.response.rect);
+            }
             if do_start_box_frame {
                 self.start_box_frame();
             }
@@ -10404,11 +8930,14 @@ impl eframe::App for LaserBurnApp {
             let mut do_import_settings = false;
             let lang = self.device.settings.language;
             let tr = |k| crate::i18n::t(k, lang);
+            let (def_pos, def_size) = self.window_pos_size("device_settings_dialog", [160.0, 100.0], [420.0, 560.0]);
 
-            egui::Window::new(tr("Device & Bed Settings"))
-                .collapsible(false)
+            let resp = egui::Window::new(tr("Device & Bed Settings"))
+                .id(egui::Id::new("device_settings_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(420.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut self.show_settings_window)
                 .show(ctx, |ui| {
                     ui.heading(tr("PhotonCAM Settings"));
@@ -10594,6 +9123,17 @@ impl eframe::App for LaserBurnApp {
                     ui.checkbox(&mut self.device.settings.enable_camera_support, tr("Enable Camera & Alignment Features"))
                         .on_hover_text("Uncheck this if your machine does not have an overhead USB camera to hide all camera buttons and menus for a clean, distraction-free interface.");
 
+                    ui.add_space(8.0);
+                    ui.separator();
+
+                    ui.label(egui::RichText::new(tr("Cut Path Optimization & Ordering:")).strong());
+                    ui.checkbox(&mut self.device.settings.opt_inner_cuts_first, tr("Cut Inside Holes First (Nesting Depth)"))
+                        .on_hover_text("Always cuts interior holes and innermost cutouts before outer boundary contours to prevent parts from shifting");
+                    ui.checkbox(&mut self.device.settings.opt_minimize_travel, tr("Minimize Rapid Travel (TSP Solver)"))
+                        .on_hover_text("Optimizes path sequence using nearest-neighbor search and rotates closed toolpaths to drastically cut down idle transit time");
+                    ui.checkbox(&mut self.device.settings.opt_allow_reversal, tr("Allow Open Toolpath Reversal"))
+                        .on_hover_text("Reverses cut direction on open curves if starting closer to current laser position");
+
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button(egui::RichText::new(tr("Save & Close")).strong()).clicked() {
@@ -10618,6 +9158,9 @@ impl eframe::App for LaserBurnApp {
                     });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("device_settings_dialog", r.response.rect);
+            }
             if close_settings {
                 self.show_settings_window = false;
             }
@@ -10638,11 +9181,14 @@ impl eframe::App for LaserBurnApp {
             let mut do_stop = false;
             let web_active = self.web_remote_active;
             let web_port = self.web_remote_port;
+            let (def_pos, def_size) = self.window_pos_size("web_remote_dialog", [180.0, 110.0], [460.0, 520.0]);
 
-            egui::Window::new("🌐 PhotonCAM Web Remote & iPad Bridge")
-                .collapsible(false)
+            let resp = egui::Window::new("🌐 PhotonCAM Web Remote & iPad Bridge")
+                .id(egui::Id::new("web_remote_dialog"))
+                .collapsible(true)
                 .resizable(false)
-                .default_width(460.0)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .open(&mut is_open)
                 .show(ctx, |ui| {
                     ui.heading("🌐 Ohjaa laseria iPadilla tai puhelimella");
@@ -10693,10 +9239,15 @@ impl eframe::App for LaserBurnApp {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(egui::RichText::new("🍓 Raspberry Pi -käyttö ilman tietokonetta:").strong());
-                    ui.label("Voit ajaa 'laserburn-bridge' -palvelinta suoraan pienellä Raspberry Pi:llä, jolloin verstaalle ei tarvita tietokonetta lainkaan!");
+                    ui.label(egui::RichText::new("Raspberry Pi -asennus (Automaattikäynnistys bootissa):").strong());
+                    ui.label("Aja Raspberry Pi:n päätteessä yhdellä komennolla:");
+                    ui.code("curl -sSL https://raw.githubusercontent.com/pietini69/photoncam/master/scripts/install_pi_bridge.sh | sudo bash");
+                    ui.label("Skripti luo systemd-palvelun, joka käynnistää PhotonCAM-sillan automaattisesti aina kun Pi saa virtaa.");
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("web_remote_dialog", r.response.rect);
+            }
             self.show_web_remote_window = is_open;
             if do_start {
                 self.start_web_remote();
@@ -10717,10 +9268,13 @@ impl eframe::App for LaserBurnApp {
 
             let max_w = (ctx.screen_rect().width() - 40.0).max(450.0);
             let max_h = (ctx.screen_rect().height() - 40.0).max(520.0);
+            let (def_pos, def_size) = self.window_pos_size("camera_feed_dialog", [100.0, 60.0], [500.0, 640.0]);
 
-            egui::Window::new(tr("Camera Feed & Alignment"))
+            let resp = egui::Window::new(tr("Camera Feed & Alignment"))
+                .id(egui::Id::new("camera_feed_dialog"))
                 .open(&mut is_open)
-                .default_size([500.0, 640.0])
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .min_size([400.0, 480.0])
                 .max_size([max_w, max_h])
                 .constrain(true)
@@ -10756,6 +9310,27 @@ impl eframe::App for LaserBurnApp {
                             self.camera_manager.refresh_devices();
                         }
                     });
+
+                    // Row 1b: Network Camera Pi Configuration (when Network source is chosen)
+                    if self.camera_manager.is_network_camera_selected() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Pi URL:").strong());
+                            let mut url = self.camera_manager.network_camera_url.clone();
+                            if ui.add(egui::TextEdit::singleline(&mut url).desired_width(260.0)).changed() {
+                                self.camera_manager.set_network_url(&url);
+                            }
+
+                            if let Some(addr) = crate::device::parse_network_port(&self.device.selected_port) {
+                                let host = addr.split(':').next().unwrap_or("photoncam.local");
+                                let auto_url = format!("http://{}:8080/api/camera/snapshot", host);
+                                if auto_url != self.camera_manager.network_camera_url {
+                                    if ui.button("📍 Use Laser Pi IP").on_hover_text(format!("Set to {}", auto_url)).clicked() {
+                                        self.camera_manager.set_network_url(&auto_url);
+                                    }
+                                }
+                            }
+                        });
+                    }
 
                     // Row 2: Stream Controls & Status
                     let c_green = self.color_green();
@@ -11389,8 +9964,34 @@ impl eframe::App for LaserBurnApp {
                         });
                 });
 
+            if let Some(r) = resp {
+                self.record_window_rect("camera_feed_dialog", r.response.rect);
+            }
             self.show_camera_window = is_open;
         }
+
+        // V2 Photoshop-Style Tool Palette & Flyouts
+        self.render_tool_palette_v2(ctx);
+
+        // Track main window dimensions
+        let screen_rect = ctx.screen_rect();
+        self.ui_layout.main_window_width = Some(screen_rect.width());
+        self.ui_layout.main_window_height = Some(screen_rect.height());
+
+        // Ensure layout is saved to disk immediately if closing window
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_ui_layout_to_disk();
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let layout = self.capture_ui_layout();
+        eframe::set_value(storage, "photoncam_ui_layout", &layout);
+        let _ = layout.save_to_disk();
+    }
+
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(10)
     }
 }
 
@@ -12024,6 +10625,18 @@ mod tests {
         app.generate_material_test_grid();
         assert!(app.doc.shapes.len() > 12, "Material test grid should create cells and text labels");
 
+        // Test Material Test in mm/min mode
+        app.doc.shapes.clear();
+        app.mat_test_speed_in_mm_min = true;
+        app.mat_test_min_speed = 600.0;
+        app.mat_test_max_speed = 2400.0;
+        app.mat_test_is_engrave = false;
+        app.generate_material_test_grid();
+        assert!(app.doc.shapes.len() > 12);
+        assert!(app.status_msg.contains("mm/min"));
+        let l1 = app.doc.layers.get(&1).expect("Layer 1 should exist");
+        assert!((l1.cut_setting.speed - 10.0).abs() < 1e-4, "Feedrate in mm/min should convert internally to mm/s");
+
         // 4. Test Image Preprocess & Ceramic Preview
         let gray = vec![0.0f32, 0.25, 0.5, 0.75, 1.0, 0.5, 0.25, 0.75, 0.5];
         let processed = crate::dither::preprocess_grayscale(&gray, 3, 3, 10.0, 20.0, 1.2, 0.5);
@@ -12528,11 +11141,14 @@ mod tests {
         doc.add_shape(Shape::Rect { layer_index: 0, x: 20.0, y: 20.0, width: 40.0, height: 40.0, corner_radius: 0.0 });
         doc.add_shape(Shape::Circle { layer_index: 0, center: Point2D::new(100.0, 100.0), radius: 15.0 });
 
-        let job_data = PreviewJobData::build(&doc, 0.0);
+        let job_data = PreviewJobData::build(&doc, 0.0, true, true, true);
         assert!(!job_data.moves.is_empty(), "Moves must not be empty");
         assert!(job_data.total_time_sec > 0.0, "Total time must be greater than zero");
         assert!(job_data.total_cut_distance > 0.0, "Total cut distance must be positive");
         assert!(job_data.total_rapid_distance > 0.0, "Total rapid distance must be positive");
+        assert_eq!(job_data.path_starts.len(), 2, "Must record path start positions for cut ordering badges");
+        assert_eq!(job_data.path_starts[0].1, 1, "First path must have cut order 1");
+        assert_eq!(job_data.path_starts[1].1, 2, "Second path must have cut order 2");
 
         let cut_moves = job_data.moves.iter().filter(|m| m.is_cut).count();
         let rapid_moves = job_data.moves.iter().filter(|m| !m.is_cut).count();
@@ -12565,6 +11181,58 @@ mod tests {
 
         crate::nesting::apply_nesting_result(&mut app.doc, &res);
         assert_eq!(app.doc.shapes.len(), 6);
+    }
+
+    #[test]
+    fn test_floating_panels_defaults_and_toggle() {
+        let mut app = LaserBurnApp::default();
+        // Properties & Layers default is open
+        assert!(app.show_properties_window);
+        // Objects list and Job control default to closed until requested
+        assert!(!app.show_objects_window);
+        assert!(!app.show_job_window);
+
+        // Starting a cut job opens Job Control HUD automatically
+        app.show_job_window = false;
+        app.doc.add_shape(Shape::Rect {
+            layer_index: 0,
+            x: 10.0,
+            y: 10.0,
+            width: 20.0,
+            height: 20.0,
+            corner_radius: 0.0,
+        });
+        // Mock connection
+        app.device.status = crate::device::ConnectionStatus::Connected;
+        app.start_job();
+        assert!(app.show_job_window, "Starting a job must automatically open the Job Control window");
+    }
+
+    #[test]
+    fn test_generators_integration() {
+        let app = LaserBurnApp::default();
+        assert!(!app.show_box_maker_window);
+        assert!(!app.show_living_hinge_window);
+        assert!(!app.show_qr_code_window);
+        assert!(!app.show_variable_text_window);
+
+        // Test QR code generation
+        let qr_shapes = crate::generator::generate_qr_shapes(&app.qr_code_params, 0).expect("QR gen");
+        assert!(!qr_shapes.is_empty());
+
+        // Test Living hinge generation
+        let hinge_cuts = crate::generator::generate_living_hinge(&app.living_hinge_params);
+        assert!(!hinge_cuts.is_empty());
+
+        // Test Box maker generation
+        let box_parts = crate::generator::generate_box_parts(&app.box_maker_params);
+        assert_eq!(box_parts.len(), 6);
+        let box_shapes = crate::generator::layout_box_shapes(&box_parts, 10.0, 10.0, 5.0, 0);
+        assert_eq!(box_shapes.len(), 6);
+
+        // Test Variable text generation
+        let var_shapes = crate::generator::generate_variable_text_shapes(&app.variable_text_params, 0, 1);
+        assert_eq!(var_shapes.len(), 10);
     }
 
     #[test]
@@ -12659,5 +11327,46 @@ endsolid coin
         let l1 = app.doc.layers.get(&1).expect("Layer 1 must exist");
         assert_eq!(l1.cut_setting.line_interval, 0.05);
         assert_eq!(l1.cut_setting.mode, CutMode::Fill);
+    }
+
+    #[test]
+    fn test_ui_layout_persistence_and_window_geometry() {
+        let mut app = LaserBurnApp::default();
+        app.show_objects_window = true;
+        app.show_material_library = true;
+        app.zoom = 3.2;
+        app.pan = egui::Vec2::new(310.0, 150.0);
+        app.jog_step = 50.0;
+        app.jog_speed = 6000.0;
+
+        app.record_window_rect(
+            "floating_properties_window",
+            egui::Rect::from_min_size(egui::pos2(500.0, 120.0), egui::vec2(380.0, 600.0)),
+        );
+
+        let layout = app.capture_ui_layout();
+        assert_eq!(layout.show_objects_window, true);
+        assert_eq!(layout.show_material_library, true);
+        assert_eq!(layout.show_camera_window, false);
+        assert!((layout.zoom - 3.2).abs() < 1e-4);
+        assert!((layout.pan_x - 310.0).abs() < 1e-4);
+        assert!((layout.pan_y - 150.0).abs() < 1e-4);
+        assert!((layout.jog_step - 50.0).abs() < 1e-4);
+        assert!((layout.jog_speed - 6000.0).abs() < 1e-4);
+
+        let (pos, size) = app.window_pos_size("floating_properties_window", [0.0, 0.0], [100.0, 100.0]);
+        assert_eq!(pos, [500.0, 120.0]);
+        assert_eq!(size, [380.0, 600.0]);
+
+        // Create new app instance and restore
+        let mut new_app = LaserBurnApp::default();
+        new_app.apply_ui_layout(layout);
+        assert_eq!(new_app.show_objects_window, true);
+        assert_eq!(new_app.show_material_library, true);
+        assert!((new_app.zoom - 3.2).abs() < 1e-4);
+        assert!((new_app.pan.x - 310.0).abs() < 1e-4);
+        let (restored_pos, restored_size) = new_app.window_pos_size("floating_properties_window", [0.0, 0.0], [100.0, 100.0]);
+        assert_eq!(restored_pos, [500.0, 120.0]);
+        assert_eq!(restored_size, [380.0, 600.0]);
     }
 }

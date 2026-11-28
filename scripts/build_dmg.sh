@@ -61,8 +61,8 @@ package_target() {
 
     if [[ "$target_name" == "universal" || "$target_name" == "arm64" ]]; then
         echo "==> Installing latest build into /Applications/PhotonCAM.app..."
-        rm -rf /Applications/PhotonCAM.app
-        cp -R "$app_dir" /Applications/PhotonCAM.app
+        rm -rf "/Applications/PhotonCAM.app"
+        cp -R "$app_dir" "/Applications/PhotonCAM.app"
     fi
 
     rm -rf "$dmg_root" "$app_dir"
